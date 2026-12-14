@@ -1003,6 +1003,7 @@ class MarketReviewLocalizationTestCase(unittest.TestCase):
             "limit_down_count": 8,
             "total_amount": 12500.0,
         }
+        fake_data_manager.get_margin_balance.return_value = None
         fake_data_manager.get_sector_rankings.return_value = (
             [{"name": "半导体", "change_pct": 3.2}],
             [{"name": "煤炭", "change_pct": -1.5}],

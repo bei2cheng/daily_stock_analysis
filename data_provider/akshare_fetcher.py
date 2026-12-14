@@ -2138,12 +2138,11 @@ class AkshareFetcher(BaseFetcher):
             )
             if df is not None and not df.empty:
                 stats = self._calc_market_stats(df)
-                if stats is not None:
-                    return stats
-            logger.warning(
-                "[MarketStats] component=market_stats provider=AkshareFetcher "
-                "api=ak.stock_zh_a_spot_em action=parse status=empty"
-            )
+            if stats is None:
+                logger.warning(
+                    "[MarketStats] component=market_stats provider=AkshareFetcher "
+                    "api=ak.stock_zh_a_spot_em action=parse status=empty"
+                )
         except TimeoutError as e:
             elapsed = time.monotonic() - started_at
             logger.warning(
@@ -2171,7 +2170,11 @@ class AkshareFetcher(BaseFetcher):
                     "[MarketStats] component=market_stats provider=AkshareFetcher "
                     "api=ak.stock_zh_a_spot action=request_start"
                 )
-                df = ak.stock_zh_a_spot()
+                df = _akshare_call_with_timeout(
+                    ak.stock_zh_a_spot,
+                    timeout=self._market_stats_call_timeout,
+                    call_name="ak.stock_zh_a_spot",
+                )
                 elapsed = time.monotonic() - started_at
                 logger.info(
                     "[MarketStats] component=market_stats provider=AkshareFetcher "

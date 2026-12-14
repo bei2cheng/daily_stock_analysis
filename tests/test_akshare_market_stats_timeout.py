@@ -52,14 +52,17 @@ def test_market_stats_eastmoney_call_uses_timeout_wrapper(monkeypatch) -> None:
     stats = fetcher.get_market_stats()
 
     assert calls == [(eastmoney_api, 7, "ak.stock_zh_a_spot_em")]
-    assert stats == {
-        "up_count": 1,
-        "down_count": 1,
-        "flat_count": 0,
-        "limit_up_count": 1,
-        "limit_down_count": 1,
-        "total_amount": 3.0,
-    }
+    assert stats["up_count"] == 1
+    assert stats["down_count"] == 1
+    assert stats["flat_count"] == 0
+    assert stats["limit_up_count"] == 1
+    assert stats["limit_down_count"] == 1
+    assert stats["limit_up_20pct_count"] == 0
+    assert stats["total_amount"] == 3.0
+    assert stats["median_change_pct"] == 0.0
+    assert stats["limit_up_down_ratio"] == 1.0
+    assert stats["lookback_10pct_count"] == 0
+    assert stats["avg_stock_price"] == 10.0
 
 
 def test_market_stats_falls_back_to_sina_after_eastmoney_timeout(
