@@ -1,30 +1,54 @@
 # -*- coding: utf-8 -*-
 import unittest
+import json
 import sys
 import os
 import shutil
 import sqlite3
 import tempfile
 import threading
-from datetime import date
+from contextlib import closing
+from datetime import date, datetime
 from unittest.mock import patch
 
 import pandas as pd
-from sqlalchemy import and_, create_engine as sqlalchemy_create_engine, inspect, select
+from sqlalchemy import and_, create_engine as sqlalchemy_create_engine, inspect, select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.sql import func
 
 # Ensure src module can be imported
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from src.config import Config
-from src.storage import Base, CURRENT_SCHEMA_VERSION, DatabaseManager, DatabaseSchemaMigration, StockDaily
+from src.storage import (
+    Base, CHAT_STATE_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION,
+    ConversationSessionState, DatabaseManager, DatabaseSchemaMigration, StockDaily,
+)
 from src.services import stock_list_parser as stock_list_parser_module
 
 class TestStorage(unittest.TestCase):
+    def test_safe_json_dumps_preserves_payload_with_non_finite_values(self) -> None:
+        payload = {
+            "行情": {"ratio": float("nan"), "change": 0.0},
+            "history": (float("inf"), {"change": float("-inf")}, 1.25),
+            "literal": "NaN",
+            "day": date(2026, 12, 1),
+        }
+
+        self.assertEqual(
+            json.loads(DatabaseManager._safe_json_dumps(payload)),
+            {
+                "行情": {"ratio": None, "change": 0.0},
+                "history": [None, {"change": None}, 1.25],
+                "literal": "NaN",
+                "day": "2026-12-01",
+            },
+        )
+
 
     @staticmethod
     def _list_sqlite_indexes(db_path: str, table_name: str) -> dict[str, list[str]]:
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             indexes = {}
             for row in conn.execute(f"PRAGMA index_list({table_name})").fetchall():
                 index_name = row[1]
@@ -38,8 +62,23 @@ class TestStorage(unittest.TestCase):
             return indexes
 
     @staticmethod
+    def _dispose_engine(manager) -> None:
+        """Release a manager's pooled engine handles explicitly.
+
+        Candidate-binding keeps the previous instance's engine alive by
+        design; on Windows its open sqlite handle would make
+        TemporaryDirectory.cleanup() fail with WinError 32.
+        """
+        engine = getattr(manager, "_engine", None)
+        if engine is not None:
+            try:
+                engine.dispose()
+            except Exception:
+                pass
+
+    @staticmethod
     def _list_sqlite_unique_indexes(db_path: str, table_name: str) -> dict[str, list[str]]:
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             rows = conn.execute(f"PRAGMA index_list({table_name})").fetchall()
             unique_indexes = {}
             for row in rows:
@@ -54,12 +93,326 @@ class TestStorage(unittest.TestCase):
                 unique_indexes[index_name] = index_columns
             return unique_indexes
 
+    def test_legacy_infinite_volume_ratio_is_missing_in_daily_dict(self):
+        self.assertIsNone(StockDaily(volume_ratio=float("inf")).to_dict()["volume_ratio"])
+
+    def test_singleton_rebinds_when_different_db_url_requested(self) -> None:
+        """Regression (issue #2436): requesting a different db_url must rebind
+        the singleton to the new URL instead of being silently ignored.
+
+        Candidate-binding semantics (review rework OR-COR-1cde6a8d /
+        OR-COR-4d62400a): a brand-new instance is fully initialized against
+        the target URL and only then atomically published; the previous
+        healthy instance is never mutated in place and its engine is not
+        disposed (cached consumers keep working)."""
+        DatabaseManager.reset_instance()
+        dir_a = tempfile.TemporaryDirectory()
+        dir_b = tempfile.TemporaryDirectory()
+        first = None
+
+        try:
+            url_a = f"sqlite:///{os.path.join(dir_a.name, 'a.db')}"
+            url_b = f"sqlite:///{os.path.join(dir_b.name, 'b.db')}"
+
+            first = DatabaseManager(db_url=url_a)
+            old_engine = first._engine
+            dispose_calls = []
+            original_dispose = old_engine.dispose
+
+            def _spy_dispose(*args, **kwargs):
+                dispose_calls.append(True)
+                return original_dispose(*args, **kwargs)
+
+            old_engine.dispose = _spy_dispose
+
+            rebound = DatabaseManager(db_url=url_b)
+
+            # Candidate-binding: the constructor returns the freshly built
+            # candidate, and the class-level singleton points at it.
+            self.assertIsNot(rebound, first)
+            self.assertIs(rebound, DatabaseManager._instance)
+            self.assertEqual(rebound._db_url, url_b)
+            self.assertIsNot(rebound._engine, old_engine)
+            # The old healthy instance was not torn down during rebind.
+            self.assertEqual(dispose_calls, [])
+            # The rebound instance is usable against the new database.
+            with rebound.get_session() as session:
+                session.execute(text("SELECT COUNT(*) FROM conversation_session_states"))
+
+            # Same db_url again: stays the exact same instance and engine.
+            again = DatabaseManager(db_url=url_b)
+            self.assertIs(again, rebound)
+            self.assertIs(again._engine, rebound._engine)
+            self.assertEqual(dispose_calls, [])
+        finally:
+            # Candidate-binding keeps the old engine alive by design; release
+            # it explicitly so the temp dirs can be removed on Windows.
+            self._dispose_engine(first)
+            DatabaseManager.reset_instance()
+            dir_a.cleanup()
+            dir_b.cleanup()
+
+    def test_new_db_url_wins_after_previous_temp_db_directory_removed(self) -> None:
+        """Regression (issue #2436): CI shard scenario. Test A binds the
+        singleton to a temp-dir database; its directory is deleted at teardown.
+        Test B requests a new db_url and must get an instance bound to it — the
+        stale instance used to survive and raise
+        'no such table: conversation_session_states'."""
+        DatabaseManager.reset_instance()
+        stale_dir = tempfile.TemporaryDirectory()
+        fresh_dir = tempfile.TemporaryDirectory()
+
+        try:
+            stale_url = f"sqlite:///{os.path.join(stale_dir.name, 'shard.db')}"
+            fresh_url = f"sqlite:///{os.path.join(fresh_dir.name, 'shard.db')}"
+
+            stale_db = DatabaseManager(db_url=stale_url)
+            with stale_db.get_session() as session:
+                session.add(ConversationSessionState(
+                    session_id="stale-session", selected_skill_ids_json="[]",
+                ))
+                session.commit()
+
+            # Teardown of test A: release pooled connections, then delete the
+            # whole temporary directory (as CI does).
+            stale_db._engine.dispose()
+            stale_dir.cleanup()
+            self.assertFalse(os.path.exists(stale_dir.name))
+
+            # Test B: the stale singleton (still bound to the removed path) used
+            # to win here; SQLAlchemy would silently recreate an empty file at
+            # the stale path and every query failed with "no such table".
+            fresh_db = DatabaseManager(db_url=fresh_url)
+            # Candidate-binding: the caller gets a new instance published as
+            # the class-level singleton; the stale object is left untouched.
+            self.assertIsNot(fresh_db, stale_db)
+            self.assertIs(fresh_db, DatabaseManager._instance)
+            self.assertEqual(fresh_db._db_url, fresh_url)
+            # The fresh database exists and is empty (not the stale database).
+            with fresh_db.get_session() as session:
+                self.assertIsNone(session.get(ConversationSessionState, "stale-session"))
+        finally:
+            DatabaseManager.reset_instance()
+            fresh_dir.cleanup()
+
+    def test_same_db_url_keeps_existing_singleton_engine(self) -> None:
+        """Same db_url must keep the process-level singleton untouched."""
+        DatabaseManager.reset_instance()
+        temp_dir = tempfile.TemporaryDirectory()
+
+        try:
+            url = f"sqlite:///{os.path.join(temp_dir.name, 'same.db')}"
+            first = DatabaseManager(db_url=url)
+            second = DatabaseManager(db_url=url)
+
+            self.assertIs(second, first)
+            self.assertIs(second._engine, first._engine)
+            self.assertEqual(second._db_url, url)
+        finally:
+            DatabaseManager.reset_instance()
+            temp_dir.cleanup()
+
+    def test_config_resolved_db_url_change_rebinds_singleton(self) -> None:
+        """Regression (issue #2436): the db_url=None path (DatabaseManager()
+        / get_instance()) resolves the URL from the current Config; a changed
+        Config database path must rebind the singleton too."""
+        DatabaseManager.reset_instance()
+        Config.reset_instance()
+        dir_a = tempfile.TemporaryDirectory()
+        dir_b = tempfile.TemporaryDirectory()
+        first = None
+
+        try:
+            with patch.dict(os.environ, {"DATABASE_PATH": os.path.join(dir_a.name, "cfg.db")}):
+                Config.reset_instance()
+                first = DatabaseManager()
+            # Candidate-binding keeps the old instance intact, so its bound
+            # URL stays usable for cached consumers.
+            first_db_url = first._db_url
+
+            with patch.dict(os.environ, {"DATABASE_PATH": os.path.join(dir_b.name, "cfg.db")}):
+                Config.reset_instance()
+                second = DatabaseManager()
+
+            self.assertIsNot(second, first)
+            self.assertIs(second, DatabaseManager._instance)
+            self.assertEqual(first._db_url, first_db_url)
+            self.assertNotEqual(second._db_url, first_db_url)
+            self.assertEqual(
+                second._db_url,
+                f"sqlite:///{os.path.abspath(os.path.join(dir_b.name, 'cfg.db'))}",
+            )
+            with second.get_session() as session:
+                session.execute(text("SELECT COUNT(*) FROM conversation_session_states"))
+        finally:
+            self._dispose_engine(first)
+            DatabaseManager.reset_instance()
+            Config.reset_instance()
+            dir_a.cleanup()
+            dir_b.cleanup()
+
+    def test_failed_rebind_preserves_healthy_singleton_for_cached_consumers(self) -> None:
+        """Regression (review OR-COR-1cde6a8d / OR-COR-4d62400a): when the
+        candidate initialization for a new db_url fails, the previous healthy
+        singleton and every consumer-cached reference to it must stay intact.
+        The old destroy-first implementation left cached references permanently
+        raising RuntimeError after a failed rebind."""
+        DatabaseManager.reset_instance()
+        dir_a = tempfile.TemporaryDirectory()
+        dir_b = tempfile.TemporaryDirectory()
+
+        try:
+            url_a = f"sqlite:///{os.path.join(dir_a.name, 'a.db')}"
+            # Target URL whose parent directory does not exist: the candidate
+            # initialization fails while creating tables (unable to open db).
+            url_b = f"sqlite:///{os.path.join(dir_b.name, 'missing', 'b.db')}"
+
+            first = DatabaseManager(db_url=url_a)
+            with first.get_session() as session:
+                session.add(ConversationSessionState(
+                    session_id="healthy-session", selected_skill_ids_json="[]",
+                ))
+                session.commit()
+
+            # Simulate a long-lived consumer that cached the manager reference
+            # (portfolio_repo.py / agent_chat_session_service.py / pipeline.py).
+            cached_ref = DatabaseManager.get_instance()
+            self.assertIs(cached_ref, first)
+
+            with self.assertRaises(OperationalError):
+                DatabaseManager(db_url=url_b)
+
+            # Old binding untouched: same singleton identity, same engine,
+            # cached reference still fully usable against the old database.
+            self.assertIs(DatabaseManager._instance, first)
+            self.assertIs(DatabaseManager.get_instance(), first)
+            self.assertEqual(first._db_url, url_a)
+            with cached_ref.get_session() as session:
+                self.assertIsNotNone(session.get(ConversationSessionState, "healthy-session"))
+        finally:
+            DatabaseManager.reset_instance()
+            dir_a.cleanup()
+            dir_b.cleanup()
+
+    def test_successful_rebind_keeps_cached_old_reference_usable(self) -> None:
+        """Regression (review OR-COR-1cde6a8d / OR-COR-4d62400a): after a
+        successful rebind the new get_instance() must be bound to the new URL
+        while previously cached references keep serving the old database
+        without errors (their engine is not disposed under them)."""
+        DatabaseManager.reset_instance()
+        dir_a = tempfile.TemporaryDirectory()
+        dir_b = tempfile.TemporaryDirectory()
+        first = None
+
+        try:
+            url_a = f"sqlite:///{os.path.join(dir_a.name, 'a.db')}"
+            url_b = f"sqlite:///{os.path.join(dir_b.name, 'b.db')}"
+
+            first = DatabaseManager(db_url=url_a)
+            with first.get_session() as session:
+                session.add(ConversationSessionState(
+                    session_id="old-ref-row", selected_skill_ids_json="[]",
+                ))
+                session.commit()
+
+            cached_ref = DatabaseManager.get_instance()
+            old_engine = first._engine
+
+            rebound = DatabaseManager(db_url=url_b)
+
+            # New singleton is bound to B; the cached reference still points
+            # at the old A-bound instance and keeps working.
+            self.assertIsNot(rebound, cached_ref)
+            self.assertIs(DatabaseManager.get_instance(), rebound)
+            self.assertEqual(rebound._db_url, url_b)
+            with rebound.get_session() as session:
+                self.assertIsNone(session.get(ConversationSessionState, "old-ref-row"))
+
+            self.assertIs(cached_ref, first)
+            self.assertEqual(cached_ref._db_url, url_a)
+            with cached_ref.get_session() as session:
+                self.assertIsNotNone(session.get(ConversationSessionState, "old-ref-row"))
+            # The old engine was never disposed out from under consumers.
+            self.assertTrue(old_engine is cached_ref._engine)
+        finally:
+            self._dispose_engine(first)
+            DatabaseManager.reset_instance()
+            dir_a.cleanup()
+            dir_b.cleanup()
+
+    def test_cached_reference_session_works_during_rebind_window(self) -> None:
+        """Regression (review OR-COR-1cde6a8d / OR-COR-4d62400a): while the
+        candidate instance for a new db_url is still initializing (before the
+        atomic publish), concurrent get_session() calls through a cached
+        reference must keep working. The old implementation flipped
+        _initialized=False first, so every concurrent session failed."""
+        DatabaseManager.reset_instance()
+        dir_a = tempfile.TemporaryDirectory()
+        dir_b = tempfile.TemporaryDirectory()
+
+        try:
+            url_a = f"sqlite:///{os.path.join(dir_a.name, 'a.db')}"
+            url_b = f"sqlite:///{os.path.join(dir_b.name, 'b.db')}"
+
+            cached_ref = DatabaseManager(db_url=url_a)
+            with cached_ref.get_session() as session:
+                session.add(ConversationSessionState(
+                    session_id="concurrent-row", selected_skill_ids_json="[]",
+                ))
+                session.commit()
+
+            init_started = threading.Event()
+            release_candidate_init = threading.Event()
+            real_telemetry = DatabaseManager._ensure_llm_usage_telemetry_columns
+
+            def slow_telemetry(instance):
+                # Injectable barrier: park the candidate initialization right
+                # before it completes, holding the rebind window open.
+                init_started.set()
+                release_candidate_init.wait(timeout=30)
+                return real_telemetry(instance)
+
+            rebind_result = {}
+
+            def _do_rebind():
+                rebind_result["rebound"] = DatabaseManager(db_url=url_b)
+
+            with patch.object(
+                DatabaseManager, "_ensure_llm_usage_telemetry_columns", slow_telemetry,
+            ):
+                rebind_thread = threading.Thread(target=_do_rebind, daemon=True)
+                rebind_thread.start()
+                self.assertTrue(init_started.wait(timeout=30))
+
+                # Rebind window: cached reference serves sessions normally and
+                # the class-level singleton identity is still the old instance.
+                with cached_ref.get_session() as session:
+                    self.assertIsNotNone(session.get(ConversationSessionState, "concurrent-row"))
+                self.assertIs(DatabaseManager._instance, cached_ref)
+
+                release_candidate_init.set()
+                rebind_thread.join(timeout=30)
+                self.assertFalse(rebind_thread.is_alive())
+
+            rebound = rebind_result["rebound"]
+            self.assertIsNot(rebound, cached_ref)
+            self.assertIs(DatabaseManager._instance, rebound)
+            self.assertEqual(rebound._db_url, url_b)
+            # Old reference remains usable after the publish as well.
+            with cached_ref.get_session() as session:
+                self.assertIsNotNone(session.get(ConversationSessionState, "concurrent-row"))
+        finally:
+            self._dispose_engine(cached_ref)
+            DatabaseManager.reset_instance()
+            dir_a.cleanup()
+            dir_b.cleanup()
+
     def test_legacy_intelligence_items_url_unique_index_rebuilds_without_collision(self) -> None:
         temp_dir = tempfile.TemporaryDirectory()
         db_path = os.path.join(temp_dir.name, "legacy_intel.sqlite")
 
         try:
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute(
                     """CREATE TABLE intelligence_sources (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -139,7 +492,7 @@ class TestStorage(unittest.TestCase):
                 unique_indexes_after["uix_intel_item_scope"],
                 ["source_id", "url", "scope_type", "scope_value", "market"],
             )
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 table_count = conn.execute("SELECT COUNT(*) FROM intelligence_items").fetchone()[0]
                 temp_tables = conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'intelligence_items_recreate_tmp_%'"
@@ -173,11 +526,9 @@ class TestStorage(unittest.TestCase):
         db._ensure_schema_migration_record()
 
         with db.get_session() as session:
-            count = session.execute(
-                select(func.count()).select_from(DatabaseSchemaMigration)
-            ).scalar_one()
+            versions = session.execute(select(DatabaseSchemaMigration.version)).scalars().all()
 
-        self.assertEqual(count, 1)
+        self.assertEqual(sorted(versions), sorted([CURRENT_SCHEMA_VERSION, CHAT_STATE_SCHEMA_VERSION]))
 
         DatabaseManager.reset_instance()
 
@@ -228,7 +579,7 @@ class TestStorage(unittest.TestCase):
         deeply_nested_json = "[" * 10_000 + "]" * 10_000
 
         try:
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute(
                     """CREATE TABLE decision_signals (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -290,7 +641,7 @@ class TestStorage(unittest.TestCase):
             with self.assertLogs("src.storage", level="INFO") as logs:
                 DatabaseManager(db_url=f"sqlite:///{db_path}")
 
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 columns = {row[1] for row in conn.execute("PRAGMA table_info(decision_signals)").fetchall()}
                 rows = conn.execute(
                     "SELECT id, decision_profile FROM decision_signals ORDER BY id"
@@ -367,7 +718,7 @@ class TestStorage(unittest.TestCase):
         db_path = os.path.join(temp_dir.name, "existing_decision_profile.db")
 
         try:
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute(
                     """CREATE TABLE decision_signals (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -397,7 +748,7 @@ class TestStorage(unittest.TestCase):
             with self.assertLogs("src.storage", level="INFO") as logs:
                 DatabaseManager(db_url=f"sqlite:///{db_path}")
 
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 profiles = conn.execute(
                     "SELECT decision_profile FROM decision_signals ORDER BY id"
                 ).fetchall()
@@ -715,6 +1066,25 @@ class TestStorage(unittest.TestCase):
         self.assertEqual(rows[0]["estimated_tokens"], 42)
 
         DatabaseManager.reset_instance()
+
+    def test_conversation_history_breaks_equal_timestamps_by_message_id(self):
+        from src.storage import ConversationMessage
+
+        DatabaseManager.reset_instance()
+        self.addCleanup(DatabaseManager.reset_instance)
+        db = DatabaseManager(db_url="sqlite:///:memory:")
+        session_id = "equal-timestamps"
+        timestamp = datetime(2026, 1, 1, 12, 0, 0)
+        with db.session_scope() as session:
+            for role, content in [("user", "q1"), ("assistant", "a1"), ("user", "q2")]:
+                session.add(ConversationMessage(
+                    session_id=session_id, role=role, content=content, created_at=timestamp,
+                ))
+
+        history = db.get_conversation_history(session_id, limit=2)
+        self.assertEqual([m["content"] for m in history], ["a1", "q2"])
+        messages = db.get_conversation_messages(session_id, limit=2)
+        self.assertEqual([m["content"] for m in messages], ["q1", "a1"])
 
     def test_provider_turns_do_not_appear_in_visible_or_web_messages_and_delete_with_session(self):
         DatabaseManager.reset_instance()
@@ -1157,8 +1527,8 @@ class TestStorage(unittest.TestCase):
 
             self.assertEqual(total, 1)
         finally:
-            temp_dir.cleanup()
             DatabaseManager.reset_instance()
+            temp_dir.cleanup()
 
     # ------------------------------------------------------------------
     # Story 1.2 — canonical_id column + dual-write (issue #2207 PR2)
@@ -1187,6 +1557,39 @@ class TestStorage(unittest.TestCase):
                 data_source VARCHAR(50),
                 created_at DATETIME,
                 updated_at DATETIME
+            )"""
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX uix_code_date ON stock_daily (code, date)"
+            )
+            conn.execute(
+                "CREATE INDEX ix_code_date ON stock_daily (code, date)"
+            )
+
+    @staticmethod
+    def _create_legacy_stock_daily_with_canonical_id(db_path: str) -> None:
+        """``stock_daily`` schema WITH a ``canonical_id`` column (for repair tests)."""
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                """CREATE TABLE stock_daily (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code VARCHAR(10) NOT NULL,
+                date DATE NOT NULL,
+                open FLOAT,
+                high FLOAT,
+                low FLOAT,
+                close FLOAT,
+                volume FLOAT,
+                amount FLOAT,
+                pct_chg FLOAT,
+                ma5 FLOAT,
+                ma10 FLOAT,
+                ma20 FLOAT,
+                volume_ratio FLOAT,
+                data_source VARCHAR(50),
+                created_at DATETIME,
+                updated_at DATETIME,
+                canonical_id VARCHAR(32)
             )"""
             )
             conn.execute(
@@ -1329,14 +1732,13 @@ class TestStorage(unittest.TestCase):
             Config.reset_instance()
             self._cleanup_temp_dir(db_dir)
 
-    def test_canonical_id_backfill_bare_index_unifies_to_index_canonical_id(self):
-        """Index-aware backfill (OR-COR-4f9ffc38): bare ``000300`` hits the
-        index registry (``matched_index`` is non-None) and backfills to the
-        index canonical_id ``sh000300`` — NOT ``sz000300`` (the stock-path
-        canonical_id the classifier would synthesise for a 6-digit
-        ``0``-prefixed code). Without this unification the same CSI-300 index
-        would split across two canonical_id buckets depending on whether the
-        caller passed a bare code or an explicit ``sh000300`` prefix."""
+    def test_canonical_id_backfill_bare_code_colliding_with_index_stays_stock(self):
+        """``_derive_canonical_id`` no longer reads
+        ``matched_index.canonical_id``. A bare ``000300`` (which collides with
+        the CSI-300 index) now derives to the stock-path canonical_id
+        ``sz000300`` — the parser contract says bare codes are always stock.
+        The index conflict is surfaced via ``matched_index`` only, never used
+        to override the canonical_id."""
         DatabaseManager.reset_instance()
         db_dir, db_path = self._make_temp_db_path()
 
@@ -1355,10 +1757,8 @@ class TestStorage(unittest.TestCase):
                     "SELECT canonical_id FROM stock_daily WHERE code='000300'"
                 ).fetchone()[0]
 
-            # Bare index code unifies to the index canonical_id via
-            # ``matched_index.canonical_id`` so bare ``000300`` and explicit
-            # ``sh000300`` land in the same bucket.
-            self.assertEqual(canonical_id, "sh000300")
+            # Bare code resolves to the stock-path canonical_id.
+            self.assertEqual(canonical_id, "sz000300")
         finally:
             DatabaseManager.reset_instance()
             Config.reset_instance()
@@ -1683,11 +2083,10 @@ class TestStorage(unittest.TestCase):
             DatabaseManager.reset_instance()
             self._cleanup_temp_dir(db_dir)
 
-    def test_save_daily_data_derives_index_aware_canonical_id_for_bare_index_code(self):
-        """OR-COR-4f9ffc38: ``save_daily_data(df, code="000300")`` with no
-        explicit canonical_id writes ``sh000300`` (index canonical_id), not
-        ``sz000300`` (stock-path canonical_id the classifier would synthesise
-        for a 6-digit ``0``-prefixed code)."""
+    def test_save_daily_data_derives_stock_canonical_id_for_bare_index_collision(self):
+        """``save_daily_data(df, code="000300")`` with no explicit
+        canonical_id writes ``sz000300`` (stock-path canonical_id), NOT
+        ``sh000300`` (the index canonical_id). Bare codes are always stock."""
         DatabaseManager.reset_instance()
         db_dir, db_path = self._make_temp_db_path()
         db = DatabaseManager(db_url=f"sqlite:///{db_path}")
@@ -1710,16 +2109,16 @@ class TestStorage(unittest.TestCase):
                         and_(StockDaily.code == "000300", StockDaily.date == date(2026, 4, 5))
                     )
                 ).scalar_one()
-            self.assertEqual(row.canonical_id, "sh000300")
+            self.assertEqual(row.canonical_id, "sz000300")
         finally:
             DatabaseManager.reset_instance()
             self._cleanup_temp_dir(db_dir)
 
-    def test_save_daily_data_converges_alias_and_prefix_to_same_canonical_id(self):
-        """OR-COR-4f9ffc38: bare ``000300``, ``sh000300`` and ``000300.SH``
-        all converge to the same canonical_id ``sh000300`` when written via
-        ``save_daily_data`` (no explicit canonical_id), so the same underlying
-        index is never split across buckets by input form."""
+    def test_save_daily_data_explicit_index_forms_derive_index_canonical_id(self):
+        """Explicit index forms (``sh000300`` / ``000300.SH``)
+        derive to the index canonical_id ``sh000300``, while the bare code
+        ``000300`` derives to the stock-path ``sz000300``. Explicit index and
+        bare stock are intentionally different buckets."""
         DatabaseManager.reset_instance()
         db_dir, db_path = self._make_temp_db_path()
         db = DatabaseManager(db_url=f"sqlite:///{db_path}")
@@ -1747,7 +2146,7 @@ class TestStorage(unittest.TestCase):
             self.assertEqual(
                 {row.code: row.canonical_id for row in rows},
                 {
-                    "000300": "sh000300",
+                    "000300": "sz000300",
                     "sh000300": "sh000300",
                     "000300.SH": "sh000300",
                 },
@@ -1796,6 +2195,242 @@ class TestStorage(unittest.TestCase):
         finally:
             DatabaseManager.reset_instance()
             Config.reset_instance()
+
+    # ------------------------------------------------------------------
+    # canonical_id repair
+    # ------------------------------------------------------------------
+
+    def test_derive_canonical_id_bare_conflict_stays_stock(self):
+        """``_derive_canonical_id`` returns the parser stock
+        canonical for bare conflict codes, never the index canonical."""
+        DatabaseManager.reset_instance()
+        db = DatabaseManager(db_url="sqlite:///:memory:")
+        try:
+            self.assertEqual(db._derive_canonical_id("000016"), "sz000016")
+            self.assertEqual(db._derive_canonical_id("930955"), "bj930955")
+            self.assertEqual(db._derive_canonical_id("sh000016"), "sh000016")
+            self.assertEqual(db._derive_canonical_id("930955.CSI"), "csi930955")
+        finally:
+            DatabaseManager.reset_instance()
+
+    def test_derive_canonical_id_rejects_unregistered_csi(self):
+        """PR #2267 review fix: an unsupported identity (unregistered
+        ``csi`` prefix or ``.CSI`` suffix) must NOT enter a persistent
+        canonical bucket — ``_derive_canonical_id`` returns None so the
+        caller persists NULL instead of the raw token."""
+        DatabaseManager.reset_instance()
+        db = DatabaseManager(db_url="sqlite:///:memory:")
+        try:
+            self.assertIsNone(db._derive_canonical_id("csi930956"))
+            self.assertIsNone(db._derive_canonical_id("CSI930956"))
+            self.assertIsNone(db._derive_canonical_id("930956.CSI"))
+            self.assertIsNone(db._derive_canonical_id("csi000300"))
+        finally:
+            DatabaseManager.reset_instance()
+
+    def test_canonical_id_repair_fixes_bare_misbucketed_rows(self):
+        """Rows whose bare code has an erroneous index canonical are
+        repaired to the parser stock canonical; explicit index rows and
+        correct stock rows are untouched."""
+        DatabaseManager.reset_instance()
+        db_dir, db_path = self._make_temp_db_path()
+
+        try:
+            self._create_legacy_stock_daily_with_canonical_id(db_path)
+            with sqlite3.connect(db_path) as conn:
+                conn.executemany(
+                    """INSERT INTO stock_daily (code, date, close, canonical_id)
+                    VALUES (?, ?, ?, ?)""",
+                    [
+                        # Mis-bucketed bare codes (old index-aware derivation).
+                        ("000001", "2026-01-01", 1.0, "sh000001"),
+                        ("000016", "2026-01-02", 2.0, "sh000016"),
+                        ("000688", "2026-01-03", 3.0, "sh000688"),
+                        ("930955", "2026-01-04", 4.0, "csi930955"),
+                        # Explicit index rows — must NOT be modified.
+                        ("sh000016", "2026-01-05", 5.0, "sh000016"),
+                        ("930955.CSI", "2026-01-06", 6.0, "csi930955"),
+                        # Correct stock row — must NOT be modified.
+                        ("600519", "2026-01-07", 7.0, "sh600519"),
+                        # Unrelated row — must NOT be modified.
+                        ("AAPL", "2026-01-08", 8.0, "AAPL"),
+                    ],
+                )
+
+            DatabaseManager(db_url=f"sqlite:///{db_path}")
+
+            with sqlite3.connect(db_path) as conn:
+                rows = dict(
+                    conn.execute(
+                        "SELECT code, canonical_id FROM stock_daily ORDER BY id"
+                    ).fetchall()
+                )
+
+            self.assertEqual(rows["000001"], "sz000001")
+            self.assertEqual(rows["000016"], "sz000016")
+            self.assertEqual(rows["000688"], "sz000688")
+            self.assertEqual(rows["930955"], "bj930955")
+            # Explicit index rows preserved.
+            self.assertEqual(rows["sh000016"], "sh000016")
+            self.assertEqual(rows["930955.CSI"], "csi930955")
+            # Correct stock + unrelated rows preserved.
+            self.assertEqual(rows["600519"], "sh600519")
+            self.assertEqual(rows["AAPL"], "AAPL")
+        finally:
+            DatabaseManager.reset_instance()
+            Config.reset_instance()
+            self._cleanup_temp_dir(db_dir)
+
+    def test_canonical_id_repair_is_idempotent(self):
+        """Running the repair a second time repairs 0 rows."""
+        DatabaseManager.reset_instance()
+        db_dir, db_path = self._make_temp_db_path()
+
+        try:
+            self._create_legacy_stock_daily_with_canonical_id(db_path)
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "INSERT INTO stock_daily (code, date, close, canonical_id) "
+                    "VALUES (?, ?, ?, ?)",
+                    ("000016", "2026-01-01", 2.0, "sh000016"),
+                )
+
+            DatabaseManager(db_url=f"sqlite:///{db_path}")
+            with sqlite3.connect(db_path) as conn:
+                first = conn.execute(
+                    "SELECT canonical_id FROM stock_daily WHERE code='000016'"
+                ).fetchone()[0]
+            self.assertEqual(first, "sz000016")
+
+            DatabaseManager.reset_instance()
+            with self.assertLogs("src.storage", level="INFO") as logs:
+                DatabaseManager(db_url=f"sqlite:///{db_path}")
+            log_text = "\n".join(logs.output)
+            self.assertIn("repaired_count=0", log_text)
+        finally:
+            DatabaseManager.reset_instance()
+            Config.reset_instance()
+            self._cleanup_temp_dir(db_dir)
+
+    def test_canonical_id_repair_skips_when_registry_empty(self):
+        """When the index registry is empty the repair is a no-op and
+        logs a WARNING; no rows are modified."""
+        DatabaseManager.reset_instance()
+        db_dir, db_path = self._make_temp_db_path()
+
+        try:
+            self._create_legacy_stock_daily_with_canonical_id(db_path)
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "INSERT INTO stock_daily (code, date, close, canonical_id) "
+                    "VALUES (?, ?, ?, ?)",
+                    ("000016", "2026-01-01", 2.0, "sh000016"),
+                )
+
+            with patch(
+                "src.data.stock_index_loader._load_active_index_rows",
+                return_value=[],
+            ), self.assertLogs("src.storage", level="WARNING") as logs:
+                DatabaseManager(db_url=f"sqlite:///{db_path}")
+
+            with sqlite3.connect(db_path) as conn:
+                canonical_id = conn.execute(
+                    "SELECT canonical_id FROM stock_daily WHERE code='000016'"
+                ).fetchone()[0]
+            self.assertEqual(canonical_id, "sh000016")
+            self.assertTrue(
+                any("registry is empty" in record.getMessage() for record in logs.records)
+            )
+        finally:
+            DatabaseManager.reset_instance()
+            Config.reset_instance()
+            self._cleanup_temp_dir(db_dir)
+
+    def test_canonical_id_repair_handles_concurrent_rewrite_safely(self):
+        """A conditional UPDATE that loses the race (row already
+        rewritten) is skipped, not double-counted."""
+        DatabaseManager.reset_instance()
+        db_dir, db_path = self._make_temp_db_path()
+
+        try:
+            self._create_legacy_stock_daily_with_canonical_id(db_path)
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "INSERT INTO stock_daily (code, date, close, canonical_id) "
+                    "VALUES (?, ?, ?, ?)",
+                    ("000016", "2026-01-01", 2.0, "sh000016"),
+                )
+
+            real_parse = stock_list_parser_module.parse_analysis_target
+
+            def racing_parse(code):
+                # Simulate a concurrent writer that already fixed the row.
+                if code == "000016":
+                    with sqlite3.connect(db_path) as conn:
+                        conn.execute(
+                            "UPDATE stock_daily SET canonical_id='sz000016' "
+                            "WHERE code='000016'"
+                        )
+                        conn.commit()
+                return real_parse(code)
+
+            with patch(
+                "src.services.stock_list_parser.parse_analysis_target",
+                side_effect=racing_parse,
+            ):
+                DatabaseManager(db_url=f"sqlite:///{db_path}")
+
+            with sqlite3.connect(db_path) as conn:
+                canonical_id = conn.execute(
+                    "SELECT canonical_id FROM stock_daily WHERE code='000016'"
+                ).fetchone()[0]
+            self.assertEqual(canonical_id, "sz000016")
+        finally:
+            DatabaseManager.reset_instance()
+            Config.reset_instance()
+            self._cleanup_temp_dir(db_dir)
+
+    def test_canonical_id_repair_queries_only_relevant_rows(self):
+        """Gap 6: the repair SQL filters to rows whose canonical_id is in the
+        active index set, so rows with unrelated canonical_ids are never
+        scanned/derived."""
+        DatabaseManager.reset_instance()
+        db_dir, db_path = self._make_temp_db_path()
+
+        try:
+            self._create_legacy_stock_daily_with_canonical_id(db_path)
+            with sqlite3.connect(db_path) as conn:
+                conn.executemany(
+                    """INSERT INTO stock_daily (code, date, close, canonical_id)
+                    VALUES (?, ?, ?, ?)""",
+                    [
+                        # Mis-bucketed bare code — must be repaired.
+                        ("000016", "2026-01-01", 2.0, "sh000016"),
+                        # Unrelated canonical — must NOT be touched.
+                        ("600519", "2026-01-02", 7.0, "sh600519"),
+                        ("AAPL", "2026-01-03", 8.0, "AAPL"),
+                        # Explicit index row — must NOT be touched.
+                        ("sh000016", "2026-01-04", 5.0, "sh000016"),
+                    ],
+                )
+
+            DatabaseManager(db_url=f"sqlite:///{db_path}")
+
+            with sqlite3.connect(db_path) as conn:
+                rows = dict(
+                    conn.execute(
+                        "SELECT code, canonical_id FROM stock_daily ORDER BY id"
+                    ).fetchall()
+                )
+            # Only the mis-bucketed bare code is repaired.
+            self.assertEqual(rows["000016"], "sz000016")
+            self.assertEqual(rows["600519"], "sh600519")
+            self.assertEqual(rows["AAPL"], "AAPL")
+            self.assertEqual(rows["sh000016"], "sh000016")
+        finally:
+            DatabaseManager.reset_instance()
+            Config.reset_instance()
+            self._cleanup_temp_dir(db_dir)
 
 if __name__ == '__main__':
     unittest.main()
