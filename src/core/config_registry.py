@@ -4806,6 +4806,37 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         ],
         "warning_codes": ["legacy_json_only_basic_rules"],
     },
+    "ANALYSIS_DECISION_SOURCE": {
+        "title": "Analysis Decision Source",
+        "description": "Who makes the tradable stock-analysis decision. llm keeps the current LLM/Agent conclusion; technical_override lets the LLM write the report and then replaces advice/score with technical analysis; technical_only skips LLM generation and uses technical analysis only.",
+        "category": "system",
+        "data_type": "string",
+        "ui_control": "select",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": "llm",
+        "options": [
+            {"label": "LLM", "value": "llm"},
+            {"label": "Technical Override", "value": "technical_override"},
+            {"label": "Technical Only", "value": "technical_only"},
+        ],
+        "validation": {"enum": ["llm", "technical_override", "technical_only"]},
+        "display_order": 18,
+        "help_key": "settings.system.ANALYSIS_DECISION_SOURCE",
+        "examples": [
+            "ANALYSIS_DECISION_SOURCE=llm",
+            "ANALYSIS_DECISION_SOURCE=technical_override",
+            "ANALYSIS_DECISION_SOURCE=technical_only",
+        ],
+        "docs": [
+            {
+                "label": "完整指南：环境变量完整列表",
+                "href": "https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/full-guide.md#环境变量完整列表",
+            },
+        ],
+        "warning_codes": [],
+    },
 }
 
 _DOC_FULL_GUIDE_ENV = [

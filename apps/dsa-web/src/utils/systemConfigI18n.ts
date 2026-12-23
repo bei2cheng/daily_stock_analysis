@@ -171,6 +171,7 @@ const fieldTitleMap: Record<string, string> = {
   REPORT_SUMMARY_ONLY: '仅分析结果摘要',
   REPORT_SHOW_LLM_MODEL: '显示分析模型',
   MAX_WORKERS: '最大并发线程数',
+  ANALYSIS_DECISION_SOURCE: '个股分析决策来源',
   SCHEDULE_ENABLED: '启用定时任务',
   DSA_RUNTIME_SCHEDULER_TIMEOUT_SECONDS: '定时分析硬超时（秒）',
   DSA_TIMEOUT_PARTIAL_NOTIFY: '超时部分完成通知',
@@ -350,6 +351,7 @@ const fieldDescriptionMap: Record<string, string> = {
   REPORT_SUMMARY_ONLY: '仅推送分析结果摘要，不包含个股详情。多股时适合快速浏览。',
   REPORT_SHOW_LLM_MODEL: '在通知报告底部显示本次分析使用的 LLM 模型名称；关闭后隐藏运行时模型信息。仅影响展示，不会影响 provider/model/Base URL、运行时模型保存、迁移或清理。',
   MAX_WORKERS: '异步任务队列最大并发数。配置保存后，队列空闲时会自动应用；繁忙时延后生效。',
+  ANALYSIS_DECISION_SOURCE: '控制个股分析最终买卖结论由谁拍板：llm 保持现状，technical_override 让 LLM 只写报告，technical_only 跳过 LLM。',
   SCHEDULE_ENABLED: '启用每日定时分析任务。',
   DSA_RUNTIME_SCHEDULER_TIMEOUT_SECONDS: 'Web/API 定时分析的最长运行时间；超时后终止独立分析进程，最小 60 秒。',
   DSA_TIMEOUT_PARTIAL_NOTIFY: 'Web/API 定时分析硬超时后，仅在已有落库结果且开关允许推送时尝试发送「部分完成」通知；设为 false 时仍记录结构化 last_error，但不推送。',
@@ -406,6 +408,11 @@ const fieldDescriptionMap: Record<string, string> = {
 };
 
 const fieldOptionLabelMap: Record<string, Record<string, string>> = {
+  ANALYSIS_DECISION_SOURCE: {
+    llm: 'LLM 结论',
+    technical_override: '技术面覆盖结论',
+    technical_only: '仅技术面结论',
+  },
   NEWS_STRATEGY_PROFILE: {
     ultra_short: '超短线（1天）',
     short: '短期（3天）',
@@ -489,6 +496,11 @@ const fieldOptionLabelMap: Record<string, Record<string, string>> = {
 };
 
 const fieldOptionLabelMapEn: Record<string, Record<string, string>> = {
+  ANALYSIS_DECISION_SOURCE: {
+    llm: 'LLM decision',
+    technical_override: 'Technical override',
+    technical_only: 'Technical only',
+  },
   NEWS_STRATEGY_PROFILE: {
     ultra_short: 'Ultra short (1 day)',
     short: 'Short (3 days)',

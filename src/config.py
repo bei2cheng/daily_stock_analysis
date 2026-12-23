@@ -251,6 +251,21 @@ AGENT_CONTEXT_COMPRESSION_PROFILES: Dict[str, AgentContextCompressionPreset] = {
 }
 
 
+def _parse_analysis_decision_source(value: Optional[str]) -> str:
+    """Parse ANALYSIS_DECISION_SOURCE with fail-open fallback to llm."""
+    allowed = {"llm", "technical_override", "technical_only"}
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return "llm"
+    if raw in allowed:
+        return raw
+    logger.warning(
+        "ANALYSIS_DECISION_SOURCE=%r is invalid; falling back to llm",
+        value,
+    )
+    return "llm"
+
+
 def parse_env_bool(value: Optional[str], default: bool = False) -> bool:
     """Parse common truthy/falsey environment-style values."""
     if value is None:
@@ -1488,6 +1503,7 @@ class Config:
     news_intel_auto_fetch_enabled: bool = False  # 是否在分析前自动初始化并拉取本地资讯源
     newsnow_base_url: str = "https://newsnow.busiyi.world"  # NewsNow HTTP API base URL (数据源侧，不影响 LLM/provider base URL)
     bias_threshold: float = 5.0  # 乖离率阈值（%），超过此值提示不追高
+    analysis_decision_source: str = "llm"  # llm | technical_override | technical_only
 
     # === Agent 模式配置 ===
     agent_backend: str = "auto"
@@ -2469,6 +2485,7 @@ class Config:
             ),
             newsnow_base_url=((os.getenv('NEWSNOW_BASE_URL') or '').strip().rstrip('/') or 'https://newsnow.busiyi.world'),
             bias_threshold=parse_env_float(os.getenv('BIAS_THRESHOLD'), 5.0, field_name='BIAS_THRESHOLD', minimum=1.0),
+            analysis_decision_source=_parse_analysis_decision_source(os.getenv('ANALYSIS_DECISION_SOURCE')),
             agent_backend=(os.getenv('AGENT_BACKEND', 'auto') or 'auto').strip().lower(),
             agent_generation_backend=agent_generation_backend,
             agent_litellm_model=agent_litellm_model,

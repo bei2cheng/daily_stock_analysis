@@ -32,6 +32,13 @@ from src.storage import get_db
 from data_provider import DataFetcherManager
 from data_provider.base import is_bse_code, normalize_stock_code
 from data_provider.realtime_types import ChipDistribution, RealtimeSource, safe_float
+from src.analysis_decision_source import (
+    apply_technical_decision,
+    build_technical_only_result,
+    is_technical_only,
+    normalize_analysis_decision_source,
+    uses_technical_decision,
+)
 from src.analyzer import (
     GeminiAnalyzer,
     AnalysisResult,
@@ -993,6 +1000,15 @@ class StockAnalysisPipeline:
             except Exception as e:
                 logger.warning(f"{log_stock_name}({code}) trend analysis failed: {e}", exc_info=True)
 
+            decision_source = self._analysis_decision_source()
+            if is_technical_only(decision_source):
+                use_agent = False
+                logger.info(
+                    "%s(%s) using technical-only decision source; skipping Agent/LLM generation",
+                    log_stock_name,
+                    code,
+                )
+
             if use_agent:
                 logger.info(f"{log_stock_name}({code}) enabling Agent mode for analysis")
                 self._emit_progress(58, f"{stock_name}：正在切换 Agent 分析链路")
@@ -1016,14 +1032,27 @@ class StockAnalysisPipeline:
 
             # Step 4: 多维度情报搜索（最新消息+风险排查+业绩预期）
             news_context = None
-            persisted_intelligence_context = self._load_persisted_intelligence_context(
-                code=code,
-                stock_name=stock_name,
-                market=market or "cn",
-            )
+            persisted_intelligence_context = None
             news_result_count: Optional[int] = None
+            social_evidence_context: Optional[str] = None
+            if is_technical_only(decision_source):
+                logger.info(
+                    "%s(%s) skipping news search for technical-only decision source",
+                    log_stock_name,
+                    code,
+                )
+            else:
+                persisted_intelligence_context = self._load_persisted_intelligence_context(
+                    code=code,
+                    stock_name=stock_name,
+                    market=market or "cn",
+                )
             self._emit_progress(46, f"{stock_name}：正在检索新闻与舆情")
-            if self.search_service is not None and self.search_service.is_available:
+            if (
+                not is_technical_only(decision_source)
+                and self.search_service is not None
+                and self.search_service.is_available
+            ):
                 logger.info(f"{log_stock_name}({code}) starting multi-dimensional intelligence search...")
 
                 # 检索已发起：此后即使一条都没拿到，也是「执行了但零命中」而非
@@ -1071,12 +1100,16 @@ class StockAnalysisPipeline:
                                 )
                     except Exception as e:
                         logger.warning(f"{log_stock_name}({code}) failed to save news intelligence: {e}")
-            else:
+            elif not is_technical_only(decision_source):
                 logger.info(f"{log_stock_name}({code}) search service unavailable, skipping intelligence search")
 
             # Step 4.5: Social sentiment intelligence (US stocks only)
-            social_evidence_context: Optional[str] = None
-            if self.social_sentiment_service is not None and self.social_sentiment_service.is_available and is_us_stock_code(code):
+            if (
+                not is_technical_only(decision_source)
+                and self.social_sentiment_service is not None
+                and self.social_sentiment_service.is_available
+                and is_us_stock_code(code)
+            ):
                 try:
                     if _is_current_stock_cancelled():
                         return None
@@ -1196,65 +1229,87 @@ class StockAnalysisPipeline:
                     f"{stock_name}：LLM 正在生成分析结果（已接收 {chars_received} 字符）",
                 )
 
-            self._emit_progress(64, f"{stock_name}：正在请求 LLM 生成报告")
-            if _is_current_stock_cancelled():
-                return None
-            llm_started_at = time.monotonic()
-            try:
-                record_llm_run_started(
-                    model=getattr(self.config, "litellm_model", None),
-                    call_type="analysis",
-                )
-                result = self.analyzer.analyze(
-                    enhanced_context,
-                    news_context=news_context,
-                    progress_callback=self._emit_progress,
-                    stream_progress_callback=_on_llm_stream,
-                    analysis_context_pack_summary=analysis_context_pack_summary,
-                )
+            if is_technical_only(decision_source):
+                self._emit_progress(64, f"{stock_name}：正在根据技术分析生成结论")
                 if _is_current_stock_cancelled():
                     return None
-                llm_duration_ms = int((time.monotonic() - llm_started_at) * 1000)
-                if result is not None:
-                    # 交给展示层区分「未配置渠道」「检索零命中」和「正常命中」。
-                    # 该值此前只进了诊断快照，报告层拿不到。
-                    result.news_result_count = news_result_count
-                    # 三路来源逐个登记，不看拼好的 news_context 整段：
-                    # format_intel_report() 零命中时仍输出占位文本，整段永远非空，
-                    # 拿它判定会把「搜了但一条没拿到」误判成有证据。
-                    result.news_evidence_present = news_evidence_present(
-                        news_result_count,
-                        social_evidence_context,
-                        persisted_intelligence_context,
+                result = build_technical_only_result(
+                    code=code,
+                    name=stock_name,
+                    trend_result=trend_result,
+                    report_language=report_language,
+                )
+            else:
+                self._emit_progress(64, f"{stock_name}：正在请求 LLM 生成报告")
+                if _is_current_stock_cancelled():
+                    return None
+                llm_started_at = time.monotonic()
+                try:
+                    record_llm_run_started(
+                        model=getattr(self.config, "litellm_model", None),
+                        call_type="analysis",
                     )
-                record_llm_run(
-                    success=bool(result and getattr(result, "success", True)),
-                    model=getattr(result, "model_used", None) if result else None,
-                    call_type="analysis",
-                    duration_ms=llm_duration_ms,
-                    error_type=(
-                        None
-                        if result and getattr(result, "success", True)
-                        else "AnalysisResultError"
-                    ),
-                    error_message=(
-                        getattr(result, "error_message", None)
-                        if result and not getattr(result, "success", True)
-                        else ("LLM returned empty result" if result is None else None)
-                    ),
-                )
-            except Exception as exc:
-                record_llm_run(
-                    success=False,
-                    model=getattr(self.config, "litellm_model", None),
-                    call_type="analysis",
-                    duration_ms=int((time.monotonic() - llm_started_at) * 1000),
-                    error_type=type(exc).__name__,
-                    error_message=exc,
-                )
-                raise
+                    result = self.analyzer.analyze(
+                        enhanced_context,
+                        news_context=news_context,
+                        progress_callback=self._emit_progress,
+                        stream_progress_callback=_on_llm_stream,
+                        analysis_context_pack_summary=analysis_context_pack_summary,
+                    )
+                    if _is_current_stock_cancelled():
+                        return None
+                    llm_duration_ms = int((time.monotonic() - llm_started_at) * 1000)
+                    if result is not None:
+                        # 交给展示层区分「未配置渠道」「检索零命中」和「正常命中」。
+                        # 该值此前只进了诊断快照，报告层拿不到。
+                        result.news_result_count = news_result_count
+                        # 三路来源逐个登记，不看拼好的 news_context 整段：
+                        # format_intel_report() 零命中时仍输出占位文本，整段永远非空，
+                        # 拿它判定会把「搜了但一条没拿到」误判成有证据。
+                        result.news_evidence_present = news_evidence_present(
+                            news_result_count,
+                            social_evidence_context,
+                            persisted_intelligence_context,
+                        )
+                    record_llm_run(
+                        success=bool(result and getattr(result, "success", True)),
+                        model=getattr(result, "model_used", None) if result else None,
+                        call_type="analysis",
+                        duration_ms=llm_duration_ms,
+                        error_type=(
+                            None
+                            if result and getattr(result, "success", True)
+                            else "AnalysisResultError"
+                        ),
+                        error_message=(
+                            getattr(result, "error_message", None)
+                            if result and not getattr(result, "success", True)
+                            else ("LLM returned empty result" if result is None else None)
+                        ),
+                    )
+                except Exception as exc:
+                    record_llm_run(
+                        success=False,
+                        model=getattr(self.config, "litellm_model", None),
+                        call_type="analysis",
+                        duration_ms=int((time.monotonic() - llm_started_at) * 1000),
+                        error_type=type(exc).__name__,
+                        error_message=exc,
+                    )
+                    raise
 
             # Step 7.5: 填充分析时的价格信息到 result
+            if (
+                result is None
+                and uses_technical_decision(decision_source)
+                and is_trend_result_populated(trend_result)
+            ):
+                result = build_technical_only_result(
+                    code=code,
+                    name=stock_name,
+                    trend_result=trend_result,
+                    report_language=report_language,
+                )
             if result:
                 if _is_current_stock_cancelled():
                     return None
@@ -1272,6 +1327,13 @@ class StockAnalysisPipeline:
             if result:
                 self._attach_candlestick_patterns(result, trend_result)
                 fill_price_position_if_needed(result, trend_result, realtime_quote)
+                if uses_technical_decision(decision_source):
+                    apply_technical_decision(
+                        result,
+                        trend_result,
+                        report_language,
+                        source=decision_source,
+                    )
                 action_source_advice = getattr(result, "operation_advice", None)
                 stabilize_decision_with_structure(result, trend_result, fundamental_context)
                 adjustments = apply_phase_decision_guardrails(
@@ -2215,6 +2277,17 @@ class StockAnalysisPipeline:
                 query_id,
                 trend_result=trend_result,
             )
+            if (
+                result is None
+                and uses_technical_decision(self._analysis_decision_source())
+                and is_trend_result_populated(trend_result)
+            ):
+                result = build_technical_only_result(
+                    code=code,
+                    name=stock_name,
+                    trend_result=trend_result,
+                    report_language=report_language,
+                )
             if result is not None:
                 self._attach_candlestick_patterns(result, trend_result)
 
@@ -2279,6 +2352,14 @@ class StockAnalysisPipeline:
 
             # price_position fallback (same as non-agent path Step 7.7)
             if result:
+                decision_source = self._analysis_decision_source()
+                if uses_technical_decision(decision_source):
+                    apply_technical_decision(
+                        result,
+                        trend_result,
+                        report_language,
+                        source=decision_source,
+                    )
                 pipeline_adjustments: list[PipelineActionAdjustment] = []
                 runtime_facts = getattr(agent_result, "runtime_facts", None)
                 pipeline_start_signal = getattr(result, "decision_type", "hold")
@@ -3182,6 +3263,11 @@ class StockAnalysisPipeline:
         if scalar and isinstance(value, (list, tuple, set)):
             return True
         return False
+
+    def _analysis_decision_source(self) -> str:
+        return normalize_analysis_decision_source(
+            getattr(self.config, "analysis_decision_source", "llm")
+        )
 
     @staticmethod
     def _trend_score_fallback(trend_result: Optional[TrendAnalysisResult]) -> Optional[int]:

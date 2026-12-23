@@ -472,6 +472,7 @@ Implementation: the review prompt asks the LLM to append one ```json structured 
 | `GUARD_PASSIVE_MODE` | Log only, never block; useful for a trial run | `false` |
 | `MARKET_REVIEW_ENABLED` | Enable market review | `true` |
 | `DAILY_MARKET_CONTEXT_ENABLED` | Inject the daily market context into stock-analysis prompts and soften aggressive buy advice in high-risk/risk-off markets; enabled by default, and market review can still run when this is set to `false` | `true` |
+| `ANALYSIS_DECISION_SOURCE` | Stock-analysis decision source: `llm` keeps the current LLM/Agent conclusion; `technical_override` lets the LLM write the report, then replaces operation advice, score, and `decision_type` with technical analysis; `technical_only` skips LLM generation and writes a backtestable technical conclusion. Technical decisions still pass through the existing structure, phase, and market-context guardrails | `llm` |
 | `MARKET_REVIEW_REGION` | Market review region: cn (A-shares), hk (HK stocks), us (US stocks), jp (JP stocks), kr (KR stocks), tw (Taiwan), au (Australia ASX, `.AX`; see [ASX support](asx_support.md)), both (all seven markets `cn,hk,us,jp,kr,tw,au`); comma-separated subsets such as `cn,tw` are supported | `cn` |
 | `MARKET_REVIEW_COLOR_SCHEME` | Index change color style in market reviews: `green_up` = green gains/red losses (default), `red_up` = red gains/green losses | `green_up` |
 | `SCHEDULE_ENABLED` | Enable scheduled tasks | `false` |

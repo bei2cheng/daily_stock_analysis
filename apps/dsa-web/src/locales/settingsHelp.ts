@@ -1412,6 +1412,19 @@ const settingsHelpZhCN: SettingsHelpMap = {
     impact: ['影响分析报告中大盘概览部分的内容和视觉呈现。'],
     notes: ['大盘分析依赖对应市场的指数数据源可用性。'],
   },
+  'settings.system.ANALYSIS_DECISION_SOURCE': {
+    title: '个股分析决策来源',
+    summary: '控制个股分析最终买卖结论由 LLM 还是技术分析拍板。',
+    usage: '可选 llm、technical_override、technical_only。默认 llm，保持当前行为。',
+    valueNotes: [
+      'llm：最终操作建议、评分和 decision_type 仍由 LLM / Agent 给出。',
+      'technical_override：继续调用 LLM 写报告，但最终可回测结论改用技术分析的 buy_signal 与 signal_score。',
+      'technical_only：跳过 LLM 生成，直接用技术分析写出操作建议、评分、摘要和止损止盈点位。',
+      'technical_override 与 technical_only 仍会经过既有结构、阶段和大盘上下文护栏。',
+    ],
+    impact: ['影响个股报告中的操作建议、历史落库结论，以及后续回测评估口径。'],
+    notes: ['技术面数据不足时，technical_override 保留 LLM 结论；technical_only 回退为观望。'],
+  },
 };
 
 const settingsHelpEnUS: SettingsHelpMap = {
@@ -2765,6 +2778,19 @@ const settingsHelpEnUS: SettingsHelpMap = {
     ],
     impact: ['Affects the market overview section in analysis reports.'],
     notes: ['Market review depends on the availability of index data sources for the selected markets.'],
+  },
+  'settings.system.ANALYSIS_DECISION_SOURCE': {
+    title: 'Analysis Decision Source',
+    summary: 'Controls whether the final stock-analysis trading decision comes from the LLM or technical analysis.',
+    usage: 'Choose llm, technical_override, or technical_only. The default llm keeps current behavior.',
+    valueNotes: [
+      'llm: operation advice, score, and decision_type still come from the LLM / Agent.',
+      'technical_override: the LLM still writes the report, then the backtestable conclusion is replaced with the technical buy_signal and signal_score.',
+      'technical_only: skip LLM generation and write advice, score, summary, and stop/target levels from technical analysis.',
+      'technical_override and technical_only still pass through the existing structure, phase, and market-context guardrails.',
+    ],
+    impact: ['Affects report advice, persisted history conclusions, and later backtest evaluation.'],
+    notes: ['If technical data is incomplete, technical_override keeps the LLM conclusion and technical_only falls back to watch.'],
   },
 };
 
