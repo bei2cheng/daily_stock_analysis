@@ -135,13 +135,36 @@ def _simulate_trade(
     last_index = min(len(bars) - 1, entry_index + params.hold_days - 1)
     exit_index = last_index
     exit_price = bars[last_index].close
-    exit_reason = "time"
+    exit_reason = "data_end"
     for index in range(entry_index, last_index + 1):
         bar = bars[index]
         if bar.low < signal.gap_high:
             exit_index = index
             exit_price = min(bar.open, signal.gap_high) if bar.open < signal.gap_high else signal.gap_high
             exit_reason = "gap_stop"
+            break
+        held_days = index - entry_index + 1
+        trend = classify_hold_trend(bars, index, params)
+        close_gain_pct = (bar.close / entry_price - 1.0) * 100.0
+        if trend == "down" and close_gain_pct > params.down_take_profit_pct:
+            exit_index = index
+            exit_price = bar.close
+            exit_reason = "trend_down_profit"
+            break
+        if trend == "down" and held_days >= params.down_hold_days:
+            exit_index = index
+            exit_price = bar.close
+            exit_reason = "trend_down_time"
+            break
+        if trend == "unclear" and held_days >= params.unclear_hold_days:
+            exit_index = index
+            exit_price = bar.close
+            exit_reason = "trend_unclear_time"
+            break
+        if trend == "up" and held_days >= params.hold_days:
+            exit_index = index
+            exit_price = bar.close
+            exit_reason = "time"
             break
 
     gross = (exit_price / entry_price - 1.0) * 100.0
@@ -164,6 +187,32 @@ def _simulate_trade(
         ),
         None,
     )
+
+
+def classify_hold_trend(
+    bars: Sequence[Bar],
+    index: int,
+    params: GapOpenParams | None = None,
+) -> str:
+    """Classify the holding-day trend from close versus M20 and its 5-day slope."""
+    params = params or GapOpenParams()
+    current_ma = _moving_average(bars, index, params.trend_ma_period)
+    previous_ma = _moving_average(bars, index - params.trend_slope_days, params.trend_ma_period)
+    if current_ma is None or previous_ma is None:
+        return "unclear"
+    close = bars[index].close
+    if close > current_ma and current_ma > previous_ma:
+        return "up"
+    if close < current_ma and current_ma < previous_ma:
+        return "down"
+    return "unclear"
+
+
+def _moving_average(bars: Sequence[Bar], index: int, period: int) -> float | None:
+    if period <= 0 or index < period - 1 or index >= len(bars):
+        return None
+    window = bars[index - period + 1 : index + 1]
+    return sum(bar.close for bar in window) / period
 
 
 def _is_limit_up_locked(code: str, prev_close: float, bar: Bar) -> bool:

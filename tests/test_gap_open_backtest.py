@@ -3,9 +3,15 @@
 
 from datetime import date, timedelta
 
-from src.core.gap_open_backtest import backtest_symbol
+from src.core.gap_open_backtest import backtest_symbol, classify_hold_trend
+from src.core.gap_open_strategy import bars_from_history
 from src.core.gap_open_strategy import STRATEGY_AGGRESSIVE, GapOpenParams
-from src.services.gap_open_backtest_service import render_gap_backtest_report
+from src.services.gap_open_backtest_service import (
+    collect_gap_trade_alerts,
+    render_gap_backtest_report,
+    render_gap_trade_alert_message,
+    run_gap_backtest,
+)
 from tests.test_gap_open_strategy import _bar, _bottom_history
 
 
@@ -31,12 +37,82 @@ def test_backtest_holds_twenty_sessions_when_gap_high_holds() -> None:
     rows.append(_bar(prev_high + 0.25, prev_high + 0.55, gap_high, prev_high + 0.42, 1800))
     hold_close = prev_high + 0.50
     for _ in range(20):
-        rows.append(_bar(prev_high + 0.44, prev_high + 0.60, gap_high + 0.02, hold_close, 1400))
+        hold_close += 0.03
+        rows.append(_bar(hold_close - 0.02, hold_close + 0.04, gap_high + 0.02, hold_close, 1400))
+    bars = bars_from_history(rows)
+    assert classify_hold_trend(bars, len(bars) - 1) == "up"
     result = backtest_symbol("600000", rows, STRATEGY_AGGRESSIVE)
     assert result.trade_count == 1
     trade = result.trades[0]
     assert trade.exit_reason == "time"
     assert trade.exit_index - trade.entry_index + 1 == 20
+    assert trade.exit_price == hold_close
+
+
+def _declining_bottom_history() -> list[dict]:
+    rows = []
+    price = 13.0
+    for _ in range(40):
+        rows.append(_bar(price, price + 0.05, price - 0.05, price, 1000))
+    for _ in range(30):
+        price -= 0.10
+        rows.append(_bar(price + 0.02, price + 0.06, price - 0.04, price, 1000))
+    return rows
+
+
+def test_downtrend_exits_on_fifth_hold_day() -> None:
+    rows = _declining_bottom_history()
+    prev_high = rows[-1]["high"]
+    gap_high = prev_high + 0.12
+    rows.append(_bar(prev_high + 0.20, prev_high + 0.40, gap_high, prev_high + 0.28, 1800))
+    hold_close = gap_high + 0.06
+    for _ in range(5):
+        rows.append(_bar(hold_close, hold_close + 0.02, gap_high + 0.02, hold_close, 1100))
+        hold_close -= 0.01
+    hold_close += 0.01
+    bars = bars_from_history(rows)
+    assert classify_hold_trend(bars, len(bars) - 1) == "down"
+    result = backtest_symbol("600000", rows, STRATEGY_AGGRESSIVE)
+    trade = result.trades[0]
+    assert trade.exit_reason == "trend_down_time"
+    assert trade.exit_index - trade.entry_index + 1 == 5
+    assert trade.exit_price == hold_close
+
+
+def test_downtrend_exits_when_close_gain_exceeds_five_percent() -> None:
+    rows = _declining_bottom_history()
+    prev_high = rows[-1]["high"]
+    gap_high = prev_high + 0.10
+    rows.append(_bar(prev_high + 0.16, prev_high + 0.30, gap_high, prev_high + 0.22, 1800))
+    entry_open = gap_high + 0.02
+    profit_close = entry_open * 1.051
+    rows.append(_bar(entry_open, entry_open + 0.02, gap_high + 0.01, entry_open, 1200))
+    rows.append(_bar(entry_open, profit_close + 0.01, gap_high + 0.01, profit_close, 1200))
+    bars = bars_from_history(rows)
+    assert classify_hold_trend(bars, len(bars) - 1) == "down"
+    result = backtest_symbol("600000", rows, STRATEGY_AGGRESSIVE)
+    trade = result.trades[0]
+    assert trade.exit_reason == "trend_down_profit"
+    assert trade.exit_price == profit_close
+    assert trade.exit_index - trade.entry_index + 1 == 2
+
+
+def test_unclear_trend_exits_on_tenth_hold_day() -> None:
+    rows = _bottom_history()
+    prev_high = rows[-1]["high"]
+    gap_high = prev_high + 0.18
+    rows.append(_bar(prev_high + 0.25, prev_high + 0.55, gap_high, prev_high + 0.42, 1800))
+    hold_close = prev_high + 0.36
+    for _ in range(10):
+        rows.append(_bar(hold_close, hold_close + 0.03, gap_high + 0.02, hold_close, 1200))
+        hold_close -= 0.005
+    hold_close += 0.005
+    bars = bars_from_history(rows)
+    assert classify_hold_trend(bars, len(bars) - 1) == "unclear"
+    result = backtest_symbol("600000", rows, STRATEGY_AGGRESSIVE)
+    trade = result.trades[0]
+    assert trade.exit_reason == "trend_unclear_time"
+    assert trade.exit_index - trade.entry_index + 1 == 10
     assert trade.exit_price == hold_close
 
 
@@ -95,3 +171,116 @@ def test_compact_trade_dates_are_normalized() -> None:
         [{"date": "20260413", "open": 10, "high": 11, "low": 9, "close": 10.5, "volume": 1000}]
     )
     assert bars[0].date == "2026-04-13"
+
+
+def _dated_aggressive_rows(*, include_next_bar: bool) -> tuple[list[dict], str]:
+    rows = _bottom_history()
+    start = date(2026, 1, 5)
+    for offset, row in enumerate(rows):
+        row["date"] = (start + timedelta(days=offset)).isoformat()
+    prev_high = rows[-1]["high"]
+    gap_high = prev_high + 0.18
+    signal_day = start + timedelta(days=len(rows))
+    rows.append(
+        {
+            **_bar(prev_high + 0.25, prev_high + 0.55, gap_high, prev_high + 0.42, 1800),
+            "date": signal_day.isoformat(),
+        }
+    )
+    if include_next_bar:
+        rows.append(
+            {
+                **_bar(prev_high + 0.44, prev_high + 0.60, prev_high + 0.30, prev_high + 0.50, 1400),
+                "date": (signal_day + timedelta(days=1)).isoformat(),
+            }
+        )
+    return rows, signal_day.isoformat()
+
+
+def test_latest_session_buy_signal_alert_includes_pending_price() -> None:
+    rows, signal_day = _dated_aggressive_rows(include_next_bar=False)
+    result = backtest_symbol("600000", rows, STRATEGY_AGGRESSIVE)
+    alerts = collect_gap_trade_alerts(
+        {"600000": rows},
+        {"600000": [result]},
+        [STRATEGY_AGGRESSIVE],
+        GapOpenParams(),
+        signal_day,
+    )
+    assert len(alerts) == 1
+    assert alerts[0]["kind"] == "buy_signal"
+    assert alerts[0]["code"] == "600000"
+    assert alerts[0]["strategy"] == STRATEGY_AGGRESSIVE
+    assert alerts[0]["signal_date"] == signal_day
+    assert alerts[0]["buy_price_pending"] is True
+    message = render_gap_trade_alert_message(alerts, signal_day)
+    assert "600000" in message
+    assert STRATEGY_AGGRESSIVE in message
+    assert signal_day in message
+    assert "待下一交易日开盘" in message
+
+
+def test_latest_session_sell_alert_includes_price_return_and_reason() -> None:
+    rows, signal_day = _dated_aggressive_rows(include_next_bar=True)
+    prev_high = rows[-3]["high"]
+    gap_high = prev_high + 0.18
+    exit_day = date.fromisoformat(signal_day) + timedelta(days=2)
+    rows.append(
+        {
+            **_bar(prev_high + 0.48, prev_high + 0.52, gap_high - 0.10, gap_high - 0.04, 1300),
+            "date": exit_day.isoformat(),
+        }
+    )
+    result = backtest_symbol("600000", rows, STRATEGY_AGGRESSIVE)
+    trade = result.trades[0]
+    alerts = collect_gap_trade_alerts(
+        {"600000": rows},
+        {"600000": [result]},
+        [STRATEGY_AGGRESSIVE],
+        GapOpenParams(),
+        trade.exit_date,
+    )
+    sell_alerts = [item for item in alerts if item["kind"] == "sell"]
+    assert len(sell_alerts) == 1
+    message = render_gap_trade_alert_message(sell_alerts, trade.exit_date)
+    assert trade.code in message
+    assert trade.exit_date in message
+    assert f"{trade.exit_price:.2f}" in message
+    assert "跌破缺口上沿" in message
+    assert f"{trade.return_pct:.2f}%" in message
+
+
+def test_gap_backtest_sends_reminder_only_when_latest_session_has_trade(tmp_path, monkeypatch) -> None:
+    rows, signal_day = _dated_aggressive_rows(include_next_bar=False)
+    sent: list[str] = []
+
+    class _Notifier:
+        def is_available(self) -> bool:
+            return True
+
+        def send(self, content: str, route_type: str | None = None) -> bool:
+            sent.append(content)
+            return True
+
+    monkeypatch.setattr("src.services.gap_open_backtest_service.REPORT_DIR", tmp_path)
+    run_gap_backtest(
+        strategies=[STRATEGY_AGGRESSIVE],
+        codes=["600000"],
+        history_fetcher=lambda code, lookback_days=500, source="auto": rows,
+        send_notification=True,
+        session_date=signal_day,
+        notifier=_Notifier(),
+    )
+    assert len(sent) == 1
+    assert "600000" in sent[0]
+
+    sent.clear()
+    run_gap_backtest(
+        strategies=[STRATEGY_AGGRESSIVE],
+        codes=["600000"],
+        history_fetcher=lambda code, lookback_days=500, source="auto": rows,
+        send_notification=True,
+        session_date="2020-01-02",
+        notifier=_Notifier(),
+    )
+    assert sent == []

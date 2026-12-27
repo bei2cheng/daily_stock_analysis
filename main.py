@@ -2652,7 +2652,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             codes = None
             if getattr(args, 'stocks', None):
                 codes = [item.strip() for item in str(args.stocks).split(',') if item.strip()]
-            report = run_gap_backtest(strategies=strategies, codes=codes)
+            report = run_gap_backtest(
+                strategies=strategies,
+                codes=codes,
+                send_notification=not getattr(args, 'no_notify', False),
+            )
             logger.info(
                 "Gap backtest completed: universe=%s failed=%s report=%s",
                 len(report.universe),

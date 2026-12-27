@@ -51,6 +51,11 @@ class GapOpenParams:
     consolidation_max_days: int = 10
     consolidation_range_pct: float = 8.0
     hold_days: int = 20
+    unclear_hold_days: int = 10
+    down_hold_days: int = 5
+    down_take_profit_pct: float = 5.0
+    trend_ma_period: int = 20
+    trend_slope_days: int = 5
     cost_bps: float = 15.0
 
 

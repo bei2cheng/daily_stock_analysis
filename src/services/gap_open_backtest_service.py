@@ -9,8 +9,9 @@ import logging
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
-from src.core.gap_open_backtest import GapBacktestResult, backtest_symbol, merge_results
-from src.core.gap_open_strategy import GAP_STRATEGIES, GapOpenParams
+from src.core.gap_open_backtest import GapBacktestResult, GapTrade, backtest_symbol, merge_results
+from src.core.gap_open_strategy import GAP_STRATEGIES, GapOpenParams, bars_from_history, detect_signal_at
+from src.core.trading_calendar import build_market_phase_context
 from src.services.screening.config import Config as ScreeningConfig
 from src.services.screening.daily import fetch_daily_history
 from src.services.screening.snapshot import fetch_snapshot_with_fallback
@@ -40,6 +41,9 @@ def run_gap_backtest(
     universe_size: int = DEFAULT_UNIVERSE_SIZE,
     history_fetcher: Callable[..., object] | None = None,
     snapshot_fetcher: Callable[..., object] | None = None,
+    send_notification: bool = True,
+    session_date: str | None = None,
+    notifier: object | None = None,
 ) -> GapBacktestReport:
     params = GapOpenParams()
     selected = _normalize_strategies(strategies)
@@ -48,6 +52,7 @@ def run_gap_backtest(
 
     per_strategy: dict[str, list[GapBacktestResult]] = {name: [] for name in selected}
     per_symbol: dict[str, list[GapBacktestResult]] = {}
+    histories: dict[str, object] = {}
     failed: list[str] = []
     for code in universe:
         try:
@@ -59,6 +64,7 @@ def run_gap_backtest(
         if history is None or getattr(history, "empty", False):
             failed.append(code)
             continue
+        histories[code] = history
         symbol_results = []
         for strategy in selected:
             symbol_result = backtest_symbol(code, history, strategy, params)
@@ -79,6 +85,9 @@ def run_gap_backtest(
         len(failed),
         report_path,
     )
+    alert_session = session_date or latest_cn_session_date()
+    alerts = collect_gap_trade_alerts(histories, per_symbol, selected, params, alert_session)
+    _notify_gap_trade_alerts(alerts, alert_session, send_notification, notifier)
     return GapBacktestReport(
         as_of=as_of,
         universe=list(universe),
@@ -108,8 +117,11 @@ def render_gap_backtest_report(
         f"- 放量倍数：当日量 / 前一日量 >= {params.volume_expand_ratio}",
         f"- 缺口观察：{params.observe_days} 日",
         f"- 地量：近 {params.dry_volume_lookback} 日成交量 {params.dry_volume_percentile:.0f}% 分位",
-        f"- 最长持有：{params.hold_days} 日",
-        f"- 止损：最低价跌破缺口上沿",
+        f"- 趋势向上最长持有：{params.hold_days} 日",
+        f"- 趋势不明：持有满 {params.unclear_hold_days} 日后，若当日仍不明则卖出；此前转为向上可继续持有",
+        f"- 趋势向下：收盘相对买入价涨超 {params.down_take_profit_pct:.0f}% 或持有满 {params.down_hold_days} 日卖出",
+        f"- 趋势标准：收盘价与 M{params.trend_ma_period} 及该均线 {params.trend_slope_days} 日方向",
+        f"- 止损：最低价跌破缺口上沿，不受趋势和持有天数限制",
         f"- 成本：双边合计 {params.cost_bps:.1f} bp",
         f"- 样本股票数：{len(universe)}",
         "",
@@ -140,6 +152,148 @@ def render_gap_backtest_report(
         lines.append(f"... 另有 {len(universe) - 40} 只")
     lines.append("")
     return "\n".join(lines)
+
+
+def latest_cn_session_date() -> str:
+    """Return the latest completed A-share session date."""
+    context = build_market_phase_context(market="cn")
+    return context.effective_daily_bar_date.isoformat()
+
+
+def collect_gap_trade_alerts(
+    histories: dict[str, object],
+    per_symbol: dict[str, Sequence[GapBacktestResult]],
+    strategies: Sequence[str],
+    params: GapOpenParams,
+    session_date: str,
+) -> list[dict[str, object]]:
+    """Collect buy and sell reminders for one A-share session."""
+    alerts: list[dict[str, object]] = []
+    for code, history in histories.items():
+        bars = bars_from_history(history)
+        session_index = next((index for index, bar in enumerate(bars) if bar.date == session_date), None)
+        symbol_results = {
+            result.strategy: result
+            for result in per_symbol.get(code, [])
+        }
+        for strategy in strategies:
+            result = symbol_results.get(strategy)
+            trades = list(result.trades) if result is not None else []
+            for trade in trades:
+                if trade.entry_date == session_date:
+                    alerts.append(_buy_alert(trade, filled=True))
+                if trade.exit_date == session_date:
+                    alerts.append(_sell_alert(trade))
+            if session_index is None or _position_covers(trades, session_date):
+                continue
+            signal = detect_signal_at(bars, session_index, strategy, params)
+            if signal is None:
+                continue
+            next_bar = bars[session_index + 1] if session_index + 1 < len(bars) else None
+            alerts.append(
+                {
+                    "kind": "buy_signal",
+                    "code": code,
+                    "strategy": strategy,
+                    "signal_date": session_date,
+                    "buy_price": None if next_bar is None else next_bar.open,
+                    "buy_price_pending": next_bar is None,
+                }
+            )
+    return alerts
+
+
+def render_gap_trade_alert_message(alerts: Sequence[dict[str, object]], session_date: str) -> str:
+    lines = [
+        f"底部跳空买卖提醒（交易日 {session_date}）",
+        "",
+    ]
+    buys = [item for item in alerts if item.get("kind") in {"buy_signal", "buy_fill"}]
+    sells = [item for item in alerts if item.get("kind") == "sell"]
+    if buys:
+        lines.append("买入")
+        for item in buys:
+            price = "待下一交易日开盘" if item.get("buy_price_pending") else _price(float(item["buy_price"]))
+            lines.append(
+                "- {code} 策略 {strategy} 信号日 {signal_date} 买入价 {price}".format(
+                    code=item["code"],
+                    strategy=item["strategy"],
+                    signal_date=item["signal_date"],
+                    price=price,
+                )
+            )
+        lines.append("")
+    if sells:
+        lines.append("卖出")
+        for item in sells:
+            lines.append(
+                "- {code} 策略 {strategy} 卖出日 {exit_date} 卖出价 {price} 收益 {ret} 原因 {reason}".format(
+                    code=item["code"],
+                    strategy=item["strategy"],
+                    exit_date=item["exit_date"],
+                    price=_price(float(item["exit_price"])),
+                    ret=_pct(float(item["return_pct"])),
+                    reason=_EXIT_REASON_LABELS.get(str(item["exit_reason"]), str(item["exit_reason"])),
+                )
+            )
+    return "\n".join(lines).strip() + "\n"
+
+
+def _notify_gap_trade_alerts(
+    alerts: Sequence[dict[str, object]],
+    session_date: str,
+    send_notification: bool,
+    notifier: object | None,
+) -> None:
+    if not alerts:
+        logger.info("Gap backtest has no buy or sell reminder for %s", session_date)
+        return
+    message = render_gap_trade_alert_message(alerts, session_date)
+    if not send_notification:
+        logger.info("Gap backtest reminders skipped because notification is disabled")
+        return
+    try:
+        if notifier is None:
+            from src.notification import NotificationService
+
+            notifier = NotificationService()
+        if not notifier.is_available():
+            logger.info("No notification channel configured; gap reminders not sent")
+            return
+        if not notifier.send(message, route_type="alert"):
+            logger.warning("Gap backtest reminder send failed")
+    except Exception as exc:
+        logger.warning("Gap backtest reminder send error: %s", exc)
+
+
+def _buy_alert(trade: GapTrade, *, filled: bool) -> dict[str, object]:
+    return {
+        "kind": "buy_fill" if filled else "buy_signal",
+        "code": trade.code,
+        "strategy": trade.strategy,
+        "signal_date": trade.signal_date,
+        "buy_price": trade.entry_price,
+        "buy_price_pending": False,
+    }
+
+
+def _sell_alert(trade: GapTrade) -> dict[str, object]:
+    return {
+        "kind": "sell",
+        "code": trade.code,
+        "strategy": trade.strategy,
+        "exit_date": trade.exit_date,
+        "exit_price": trade.exit_price,
+        "return_pct": trade.return_pct,
+        "exit_reason": trade.exit_reason,
+    }
+
+
+def _position_covers(trades: Sequence[GapTrade], session_date: str) -> bool:
+    for trade in trades:
+        if trade.entry_date and trade.exit_date and trade.entry_date <= session_date <= trade.exit_date:
+            return True
+    return False
 
 
 def _normalize_strategies(strategies: Sequence[str] | None) -> list[str]:
@@ -198,7 +352,11 @@ def _resolve_universe(
 
 _EXIT_REASON_LABELS = {
     "gap_stop": "跌破缺口上沿",
-    "time": "持有到期",
+    "time": "趋势向上持有到期",
+    "data_end": "行情结束平仓",
+    "trend_down_profit": "趋势向下且收盘涨超5%",
+    "trend_down_time": "趋势向下且持有已满5日",
+    "trend_unclear_time": "趋势不明且持有已满10日",
 }
 
 
@@ -240,18 +398,19 @@ def _render_symbol_sections(
                 continue
             lines.extend(
                 [
-                    "| 信号日 | 买入日 | 买入价 | 卖出日 | 卖出价 | 收益 | 卖出原因 |",
-                    "| --- | --- | ---: | --- | ---: | ---: | --- |",
+                    "| 信号日 | 买入日 | 买入价 | 卖出日 | 卖出价 | 持有交易日 | 收益 | 卖出原因 |",
+                    "| --- | --- | ---: | --- | ---: | ---: | ---: | --- |",
                 ]
             )
             for trade in result.trades:
                 lines.append(
-                    "| {signal} | {entry_date} | {entry_price} | {exit_date} | {exit_price} | {ret} | {reason} |".format(
+                    "| {signal} | {entry_date} | {entry_price} | {exit_date} | {exit_price} | {held} | {ret} | {reason} |".format(
                         signal=_date_text(trade.signal_date),
                         entry_date=_date_text(trade.entry_date),
                         entry_price=_price(trade.entry_price),
                         exit_date=_date_text(trade.exit_date),
                         exit_price=_price(trade.exit_price),
+                        held=trade.exit_index - trade.entry_index + 1,
                         ret=_pct(trade.return_pct),
                         reason=_EXIT_REASON_LABELS.get(trade.exit_reason, trade.exit_reason),
                     )
