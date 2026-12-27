@@ -250,6 +250,26 @@ def test_latest_session_sell_alert_includes_price_return_and_reason() -> None:
     assert f"{trade.return_pct:.2f}%" in message
 
 
+def test_data_end_close_is_kept_in_backtest_but_not_alerted() -> None:
+    rows, signal_day = _dated_aggressive_rows(include_next_bar=True)
+    result = backtest_symbol("600000", rows, STRATEGY_AGGRESSIVE)
+    trade = result.trades[0]
+    assert trade.exit_reason == "data_end"
+    assert trade.exit_date == (date.fromisoformat(signal_day) + timedelta(days=1)).isoformat()
+
+    alerts = collect_gap_trade_alerts(
+        {"600000": rows},
+        {"600000": [result]},
+        [STRATEGY_AGGRESSIVE],
+        GapOpenParams(),
+        trade.exit_date,
+    )
+    assert [item["kind"] for item in alerts] == ["buy_fill"]
+    message = render_gap_trade_alert_message(alerts, trade.exit_date)
+    assert "卖出" not in message
+    assert "行情结束平仓" not in message
+
+
 def test_gap_backtest_sends_reminder_only_when_latest_session_has_trade(tmp_path, monkeypatch) -> None:
     rows, signal_day = _dated_aggressive_rows(include_next_bar=False)
     sent: list[str] = []

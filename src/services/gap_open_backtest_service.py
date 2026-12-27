@@ -182,7 +182,7 @@ def collect_gap_trade_alerts(
             for trade in trades:
                 if trade.entry_date == session_date:
                     alerts.append(_buy_alert(trade, filled=True))
-                if trade.exit_date == session_date:
+                if trade.exit_date == session_date and trade.exit_reason != "data_end":
                     alerts.append(_sell_alert(trade))
             if session_index is None or _position_covers(trades, session_date):
                 continue
