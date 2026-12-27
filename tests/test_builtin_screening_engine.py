@@ -33,6 +33,10 @@ SCREENING_ROOT = REPO_ROOT / "src" / "services" / "screening"
 ORIGINAL_SCREENING_FILES = frozenset({
     "factor_mapping.py",
     "strategies/us_liquid_momentum.yaml",
+    "strategies/gap_open_aggressive.yaml",
+    "strategies/gap_shrink_pullback.yaml",
+    "strategies/gap_refill_breakout.yaml",
+    "strategies/gap_consolidation_breakout.yaml",
 })
 
 
@@ -119,6 +123,10 @@ def test_bundled_strategies_are_loaded_from_the_internal_package() -> None:
         "blue_chip_income",
         "capital_heat",
         "dual_low",
+        "gap_consolidation_breakout",
+        "gap_open_aggressive",
+        "gap_refill_breakout",
+        "gap_shrink_pullback",
         "low_volatility_quality",
         "momentum_quality",
         "oversold_reversal",

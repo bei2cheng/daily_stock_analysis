@@ -46,6 +46,7 @@ _SCREENING_KEYS = {
     "event_profile",
     "ranking_hints",
     "max_output",
+    "daily_enrich_max_candidates",
 }
 _HARD_FILTER_KEYS = set(HardFilterConfig.__dataclass_fields__.keys())
 _SCORING_PROFILE_KEYS = {
@@ -240,6 +241,10 @@ def load_strategy(filepath: Path) -> Strategy:
         ),
         ranking_hints=screening_data.get("ranking_hints", ""),
         max_output=screening_data.get("max_output", 5),
+        daily_enrich_max_candidates=_optional_daily_enrich_limit(
+            screening_data.get("daily_enrich_max_candidates"),
+            filepath,
+        ),
     )
 
     from src.services.screening.scorer import normalized_factor_weights
@@ -1091,6 +1096,22 @@ def _validated_factor_weights(screening_data: dict, filepath: Path) -> dict[Any,
         else:
             validated[key] = weight
     return validated
+
+
+def _optional_daily_enrich_limit(value: object, filepath: Path) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        limit = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Invalid daily_enrich_max_candidates in strategy file: {filepath}"
+        ) from exc
+    if limit < 1:
+        raise ValueError(
+            f"daily_enrich_max_candidates must be >= 1 in strategy file: {filepath}"
+        )
+    return limit
 
 
 def _optional_mapping(

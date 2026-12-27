@@ -232,7 +232,11 @@ def _screen_with_config(
     )
     daily_needed = requires_daily_features(effective_hard_filters)
     daily_requested = config.daily_enrich_enabled if daily_enrich is None else daily_enrich
-    daily_limit = daily_enrich_max_candidates or config.daily_enrich_max_candidates
+    daily_limit = (
+        daily_enrich_max_candidates
+        or screening.daily_enrich_max_candidates
+        or config.daily_enrich_max_candidates
+    )
     snapshot_filters = without_daily_filters(effective_hard_filters) if daily_needed else effective_hard_filters
 
     # 2. Fetch snapshot

@@ -409,6 +409,7 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
   python main.py --schedule         # 启用定时任务模式
   python main.py --market-review    # 仅运行大盘复盘
   python main.py --etf-rotation     # ETF 轮动：最新信号 + 规则回测报告
+  python main.py --gap-backtest     # 底部跳空规则回测（不调用 LLM）
         '''
     )
 
@@ -580,6 +581,19 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
         '--etf-rotation',
         action='store_true',
         help='运行 ETF 轮动：输出最新调仓信号与规则回测报告（不调用 LLM，配置见 ETF_ROTATION_*）'
+    )
+
+    parser.add_argument(
+        '--gap-backtest',
+        action='store_true',
+        help='运行底部跳空高开规则回测（不调用 LLM，见 docs/gap-open-strategies.md）'
+    )
+
+    parser.add_argument(
+        '--gap-strategy',
+        type=str,
+        default='all',
+        help='跳空回测策略：all 或 gap_open_aggressive / gap_shrink_pullback / gap_refill_breakout / gap_consolidation_breakout'
     )
 
     return parser.parse_args(argv)
@@ -2227,7 +2241,7 @@ def _skips_stock_entry(args: argparse.Namespace, config: Config) -> bool:
     ``--stocks``/``STOCK_LIST`` tokens nor refresh the stock-index registry
     before the mode dispatch, otherwise an unsupported index token would
     wrongly block a run that never consumes it. Covered modes:
-    ``--backtest``, ``--market-review``, ``--etf-rotation``, ``--serve-only``/``--webui-only``,
+    ``--backtest``, ``--market-review``, ``--etf-rotation``, ``--gap-backtest``, ``--serve-only``/``--webui-only``,
     ``--portfolio`` (any value) and ``--schedule``/``config.schedule_enabled``.
     ``--serve`` (not serve-only) and plain one-shot runs still consume the
     stock list and stay outside the guard. The webui-only flag is read
@@ -2237,6 +2251,7 @@ def _skips_stock_entry(args: argparse.Namespace, config: Config) -> bool:
     return bool(
         getattr(args, "backtest", False)
         or getattr(args, "etf_rotation", False)
+        or getattr(args, "gap_backtest", False)
         or getattr(args, "market_review", False)
         or getattr(args, "serve_only", False)
         or getattr(args, "webui_only", False)
@@ -2349,6 +2364,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ("schedule", "--schedule"),
                 ("market_review", "--market-review"),
                 ("etf_rotation", "--etf-rotation"),
+                ("gap_backtest", "--gap-backtest"),
             )
             if getattr(args, attr, False)
         ]
@@ -2623,6 +2639,25 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"Backtest completed: processed={stats.get('processed')} saved={stats.get('saved')} "
                 f"completed={stats.get('completed')} insufficient={stats.get('insufficient')} "
                 f"errors={stats.get('errors')}"
+            )
+            return 0
+
+        # 模式0.4: 底部跳空规则回测（不调用 LLM）
+        if getattr(args, 'gap_backtest', False):
+            logger.info("Mode: Gap-open rule backtest")
+            from src.services.gap_open_backtest_service import run_gap_backtest
+
+            raw_strategy = str(getattr(args, 'gap_strategy', 'all') or 'all').strip()
+            strategies = [item.strip() for item in raw_strategy.split(',') if item.strip()]
+            codes = None
+            if getattr(args, 'stocks', None):
+                codes = [item.strip() for item in str(args.stocks).split(',') if item.strip()]
+            report = run_gap_backtest(strategies=strategies, codes=codes)
+            logger.info(
+                "Gap backtest completed: universe=%s failed=%s report=%s",
+                len(report.universe),
+                len(report.failed_codes),
+                report.report_path,
             )
             return 0
 

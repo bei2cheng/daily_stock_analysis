@@ -1,0 +1,37 @@
+# Gap filled within three days, then dry-up and volume break of the gap high.
+name: gap_refill_breakout
+display_name: 补缺口再突破
+description: 底部跳空后三日内回补，地量企稳后再放量突破缺口上沿
+version: "1.0"
+category: trend
+tags: [gap, refill, breakout]
+style:
+  risk_profile: balanced
+  holding_period: swing
+  execution_style: breakout
+  market_regime: [risk_on, reversal]
+  capital_profile: medium_liquidity
+  ui_badge: 突破
+
+screening:
+  enabled: true
+  market_scope: [cn]
+  daily_enrich_max_candidates: 300
+  hard_filters:
+    exclude_st: true
+    amount_min: 80000000
+    require_gap_refill_breakout: true
+    exclude_gap_high_exit: true
+  tech_weight: 0.55
+  factor_weights:
+    momentum: 0.32
+    activity: 0.26
+    liquidity: 0.18
+    stability: 0.14
+    reversal: 0.10
+  ranking_hints: |
+    优先关注：
+    1. 跳空后三日内出现回补，说明抛压已经暴露
+    2. 随后量能萎缩到地量并企稳
+    3. 再次放量且收盘重新站上原缺口上沿
+  max_output: 5

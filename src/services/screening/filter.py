@@ -37,6 +37,11 @@ _DAILY_FILTER_DEFAULTS = {
     "max_drawdown_20d_pct_max": None,
     "atr_20_pct_min": None,
     "atr_20_pct_max": None,
+    "require_gap_open_aggressive": False,
+    "require_gap_shrink_pullback": False,
+    "require_gap_refill_breakout": False,
+    "require_gap_consolidation_breakout": False,
+    "exclude_gap_high_exit": False,
 }
 
 
@@ -113,6 +118,13 @@ def apply_hard_filters(df: pd.DataFrame, filters: HardFilterConfig) -> pd.DataFr
     mask = _filter_max(result, mask, ["max_drawdown_20d_pct"], filters.max_drawdown_20d_pct_max)
     mask = _filter_min(result, mask, ["atr_20_pct"], filters.atr_20_pct_min)
     mask = _filter_max(result, mask, ["atr_20_pct"], filters.atr_20_pct_max)
+    mask = _filter_bool_true(result, mask, "gap_open_aggressive", filters.require_gap_open_aggressive)
+    mask = _filter_bool_true(result, mask, "gap_shrink_pullback", filters.require_gap_shrink_pullback)
+    mask = _filter_bool_true(result, mask, "gap_refill_breakout", filters.require_gap_refill_breakout)
+    mask = _filter_bool_true(
+        result, mask, "gap_consolidation_breakout", filters.require_gap_consolidation_breakout
+    )
+    mask = _filter_bool_false(result, mask, "gap_high_exit", filters.exclude_gap_high_exit)
 
     return result.loc[mask].copy()
 
@@ -156,6 +168,7 @@ def check_hard_filters(snapshot: dict[str, object], filters: HardFilterConfig) -
         "volume_ratio": ["volume_ratio", "量比"],
         "turnover_rate": ["turnover_rate", "换手率"],
         "change_pct": ["change_pct", "涨跌幅"],
+        "exclude_gap_high_exit": ["gap_high_exit"],
     }
     for item in fields(filters):
         name = item.name
@@ -284,6 +297,28 @@ def hard_filter_rejection_summary(
     record_max("max_drawdown_20d_pct_max", ["max_drawdown_20d_pct"], filters.max_drawdown_20d_pct_max)
     record_min("atr_20_pct_min", ["atr_20_pct"], filters.atr_20_pct_min)
     record_max("atr_20_pct_max", ["atr_20_pct"], filters.atr_20_pct_max)
+    if filters.require_gap_open_aggressive:
+        record(
+            "require_gap_open_aggressive",
+            _filter_bool_true(df, mask, "gap_open_aggressive", True),
+        )
+    if filters.require_gap_shrink_pullback:
+        record(
+            "require_gap_shrink_pullback",
+            _filter_bool_true(df, mask, "gap_shrink_pullback", True),
+        )
+    if filters.require_gap_refill_breakout:
+        record(
+            "require_gap_refill_breakout",
+            _filter_bool_true(df, mask, "gap_refill_breakout", True),
+        )
+    if filters.require_gap_consolidation_breakout:
+        record(
+            "require_gap_consolidation_breakout",
+            _filter_bool_true(df, mask, "gap_consolidation_breakout", True),
+        )
+    if filters.exclude_gap_high_exit:
+        record("exclude_gap_high_exit", _filter_bool_false(df, mask, "gap_high_exit", True))
 
     return diagnostics
 
@@ -384,6 +419,36 @@ def hard_filter_waterfall(
     record_max("max_drawdown_20d_pct_max", ["max_drawdown_20d_pct"], filters.max_drawdown_20d_pct_max)
     record_min("atr_20_pct_min", ["atr_20_pct"], filters.atr_20_pct_min)
     record_max("atr_20_pct_max", ["atr_20_pct"], filters.atr_20_pct_max)
+    if filters.require_gap_open_aggressive:
+        record(
+            "require_gap_open_aggressive",
+            _filter_bool_true(df, mask, "gap_open_aggressive", True),
+            ["gap_open_aggressive"],
+        )
+    if filters.require_gap_shrink_pullback:
+        record(
+            "require_gap_shrink_pullback",
+            _filter_bool_true(df, mask, "gap_shrink_pullback", True),
+            ["gap_shrink_pullback"],
+        )
+    if filters.require_gap_refill_breakout:
+        record(
+            "require_gap_refill_breakout",
+            _filter_bool_true(df, mask, "gap_refill_breakout", True),
+            ["gap_refill_breakout"],
+        )
+    if filters.require_gap_consolidation_breakout:
+        record(
+            "require_gap_consolidation_breakout",
+            _filter_bool_true(df, mask, "gap_consolidation_breakout", True),
+            ["gap_consolidation_breakout"],
+        )
+    if filters.exclude_gap_high_exit:
+        record(
+            "exclude_gap_high_exit",
+            _filter_bool_false(df, mask, "gap_high_exit", True),
+            ["gap_high_exit"],
+        )
 
     return steps
 
@@ -415,6 +480,11 @@ def requires_daily_features(filters: HardFilterConfig) -> bool:
         filters.max_drawdown_20d_pct_max is not None,
         filters.atr_20_pct_min is not None,
         filters.atr_20_pct_max is not None,
+        filters.require_gap_open_aggressive,
+        filters.require_gap_shrink_pullback,
+        filters.require_gap_refill_breakout,
+        filters.require_gap_consolidation_breakout,
+        filters.exclude_gap_high_exit,
     ])
 
 
@@ -485,6 +555,23 @@ def _filter_bool_true(
             f"Missing required daily feature column for bool filter: {col_name}"
         )
     return mask & (df[col_name] == True)  # noqa: E712
+
+
+def _filter_bool_false(
+    df: pd.DataFrame,
+    mask: pd.Series,
+    col_name: str,
+    enabled: bool,
+) -> pd.Series:
+    if not enabled:
+        return mask
+    if not mask.any():
+        return mask
+    if col_name not in df.columns:
+        raise SnapshotFieldMissingError(
+            f"Missing required daily feature column for bool filter: {col_name}"
+        )
+    return mask & (df[col_name] == False)  # noqa: E712
 
 
 def _filter_in(

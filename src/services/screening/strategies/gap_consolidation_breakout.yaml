@@ -1,0 +1,37 @@
+# Bottom gap then tight consolidation, then range breakout.
+name: gap_consolidation_breakout
+display_name: 跳空横盘突破
+description: 底部跳空后缩量横盘，放量或阳线突破横盘上沿
+version: "1.0"
+category: trend
+tags: [gap, consolidation, breakout]
+style:
+  risk_profile: balanced
+  holding_period: swing
+  execution_style: breakout
+  market_regime: [risk_on, trend]
+  capital_profile: medium_liquidity
+  ui_badge: 横盘
+
+screening:
+  enabled: true
+  market_scope: [cn]
+  daily_enrich_max_candidates: 300
+  hard_filters:
+    exclude_st: true
+    amount_min: 80000000
+    require_gap_consolidation_breakout: true
+    exclude_gap_high_exit: true
+  tech_weight: 0.55
+  factor_weights:
+    momentum: 0.30
+    activity: 0.24
+    liquidity: 0.18
+    stability: 0.18
+    reversal: 0.10
+  ranking_hints: |
+    优先关注：
+    1. 底部放量跳空后价格仍守在缺口上方
+    2. 随后数日窄幅横盘，量能相对均衡
+    3. 放量或阳线突破横盘上沿，视为方向选择完成
+  max_output: 5

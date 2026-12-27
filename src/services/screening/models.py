@@ -48,6 +48,11 @@ class HardFilterConfig:
     max_drawdown_20d_pct_max: float | None = None
     atr_20_pct_min: float | None = None
     atr_20_pct_max: float | None = None
+    require_gap_open_aggressive: bool = False
+    require_gap_shrink_pullback: bool = False
+    require_gap_refill_breakout: bool = False
+    require_gap_consolidation_breakout: bool = False
+    exclude_gap_high_exit: bool = False
 
 
 @dataclass
@@ -64,6 +69,7 @@ class ScreeningConfig:
     event_profile: dict[str, Any] = field(default_factory=dict)
     ranking_hints: str = ""
     max_output: int = 5
+    daily_enrich_max_candidates: int | None = None
 
 
 @dataclass

@@ -1,0 +1,37 @@
+# Unfilled bottom gap with shrinking pullback above the gap high.
+name: gap_shrink_pullback
+display_name: 跳空缩量回踩
+description: 底部放量跳空后连续三日不补缺口，缩量回踩上沿不破
+version: "1.0"
+category: trend
+tags: [gap, pullback, volume]
+style:
+  risk_profile: balanced
+  holding_period: swing
+  execution_style: pullback_continuation
+  market_regime: [risk_on, trend]
+  capital_profile: medium_liquidity
+  ui_badge: 回踩
+
+screening:
+  enabled: true
+  market_scope: [cn]
+  daily_enrich_max_candidates: 300
+  hard_filters:
+    exclude_st: true
+    amount_min: 80000000
+    require_gap_shrink_pullback: true
+    exclude_gap_high_exit: true
+  tech_weight: 0.55
+  factor_weights:
+    momentum: 0.28
+    activity: 0.18
+    liquidity: 0.18
+    stability: 0.22
+    reversal: 0.14
+  ranking_hints: |
+    优先关注：
+    1. 缺口形成后至少三日未回补上沿
+    2. 回踩仍在缺口上方，且成交量较跳空日明显萎缩
+    3. 回踩当天价格不再远离缺口上沿
+  max_output: 5
