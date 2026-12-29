@@ -14,6 +14,7 @@ from src.core.gap_open_strategy import (
     bars_from_history,
     detect_signal_at,
     entry_open_clears_gap_high,
+    entry_open_within_chase_limit,
 )
 
 
@@ -40,6 +41,7 @@ class GapBacktestResult:
     trades: list[GapTrade] = field(default_factory=list)
     skipped_limit_up: int = 0
     skipped_no_bar: int = 0
+    signal_count: int = 0
 
     @property
     def trade_count(self) -> int:
@@ -97,11 +99,12 @@ def backtest_symbol(
         signal = detect_signal_at(bars, index, strategy, params)
         if signal is None:
             continue
+        result.signal_count += 1
         trade, skip_reason = _simulate_trade(code, bars, signal, params)
         if trade is None:
             if skip_reason == "limit_up":
                 result.skipped_limit_up += 1
-            elif skip_reason != "weak_open":
+            elif skip_reason not in {"weak_open", "chase_open"}:
                 result.skipped_no_bar += 1
             continue
         result.trades.append(trade)
@@ -115,6 +118,7 @@ def merge_results(strategy: str, parts: Sequence[GapBacktestResult]) -> GapBackt
         merged.trades.extend(part.trades)
         merged.skipped_limit_up += part.skipped_limit_up
         merged.skipped_no_bar += part.skipped_no_bar
+        merged.signal_count += part.signal_count
     return merged
 
 
@@ -133,6 +137,8 @@ def _simulate_trade(
         return None, "limit_up"
     if not entry_open_clears_gap_high(entry_bar.open, signal.gap_high, params):
         return None, "weak_open"
+    if not entry_open_within_chase_limit(entry_bar.open, prev_close, params):
+        return None, "chase_open"
 
     entry_price = entry_bar.open
     last_index = min(len(bars) - 1, entry_index + params.hold_days - 1)

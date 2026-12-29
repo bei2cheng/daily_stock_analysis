@@ -17,6 +17,7 @@ from src.core.gap_open_strategy import (
     bars_from_history,
     detect_signal_at,
     entry_open_clears_gap_high,
+    entry_open_within_chase_limit,
 )
 from src.core.trading_calendar import build_market_phase_context
 from src.services.screening.config import Config as ScreeningConfig
@@ -137,19 +138,23 @@ def render_gap_backtest_report(
         f"- 趋势不明：持有满 {params.unclear_hold_days} 日后，若当日仍不明则卖出；此前转为向上可继续持有",
         f"- 趋势向下：收盘相对买入价涨超 {params.down_take_profit_pct:.0f}% 或持有满 {params.down_hold_days} 日卖出",
         f"- 趋势标准：收盘价与 M{params.trend_ma_period} 及该均线 {params.trend_slope_days} 日方向",
-        f"- 买入过滤：底部跳空当日要求信号日收盘高于缺口上沿至少 {params.min_close_above_gap_pct:.1f}%；次日开盘高于缺口上沿不足 {params.min_entry_open_above_gap_pct:.1f}% 则放弃买入",
+        f"- 买入过滤：底部跳空当日要求信号日收盘高于缺口上沿至少 {params.min_close_above_gap_pct:.1f}%；次日开盘高于缺口上沿不足 {params.min_entry_open_above_gap_pct:.1f}% 则放弃买入；次日开盘相对信号日收盘涨超 {params.max_entry_open_chase_pct:.1f}% 则放弃买入",
         f"- 止损：最低价跌破缺口上沿，不受趋势和持有天数限制",
         f"- 成本：双边合计 {params.cost_bps:.1f} bp",
         f"- 样本股票数：{len(universe)}",
         "",
         "## 分策略结果",
         "",
-        "| 策略 | 交易次数 | 胜率 | 平均收益 | 中位收益 | 盈亏比 | 涨停买不进 |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| 策略 | 交易次数 | 胜率 | 平均收益 | 中位收益 | 盈亏比 | 涨停买不进 | 交易股票数 | 候选股票数 | 交易占比 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
+    failed = set(failed_codes)
+    loaded_universe = [code for code in universe if code not in failed]
+    grouped = per_symbol or _group_results_by_symbol(results)
     for result in results:
+        traded_stocks, candidate_stocks = _strategy_stock_coverage(result.strategy, loaded_universe, grouped)
         lines.append(
-            "| {strategy} | {count} | {win} | {avg} | {median} | {pf} | {skip} |".format(
+            "| {strategy} | {count} | {win} | {avg} | {median} | {pf} | {skip} | {traded} | {candidates} | {ratio} |".format(
                 strategy=result.strategy,
                 count=result.trade_count,
                 win=_pct(result.win_rate, scale=100.0),
@@ -157,6 +162,9 @@ def render_gap_backtest_report(
                 median=_pct(result.median_return_pct),
                 pf=_num(result.profit_factor),
                 skip=result.skipped_limit_up,
+                traded=traded_stocks,
+                candidates=candidate_stocks,
+                ratio=_pct((traded_stocks / candidate_stocks) if candidate_stocks else None, scale=100.0),
             )
         )
     lines.extend(_render_symbol_sections(universe, results, failed_codes, per_symbol))
@@ -303,6 +311,12 @@ def collect_gap_trade_alerts(
                 continue
             next_bar = bars[session_index + 1] if session_index + 1 < len(bars) else None
             if next_bar is not None and not entry_open_clears_gap_high(next_bar.open, signal.gap_high, params):
+                continue
+            if next_bar is not None and not entry_open_within_chase_limit(
+                next_bar.open,
+                bars[session_index].close,
+                params,
+            ):
                 continue
             alerts.append(
                 {
@@ -531,6 +545,25 @@ def _render_symbol_sections(
                 )
             lines.append("")
     return lines
+
+
+def _strategy_stock_coverage(
+    strategy: str,
+    universe: Sequence[str],
+    grouped: dict[str, Sequence[GapBacktestResult]],
+) -> tuple[int, int]:
+    traded = 0
+    candidates = 0
+    for code in universe:
+        symbol_results = grouped.get(code) or []
+        matched = next((item for item in symbol_results if item.strategy == strategy), None)
+        if matched is None:
+            continue
+        if matched.signal_count > 0 or matched.trade_count > 0 or matched.skipped_limit_up > 0:
+            candidates += 1
+        if matched.trade_count > 0:
+            traded += 1
+    return traded, candidates
 
 
 def _group_results_by_symbol(

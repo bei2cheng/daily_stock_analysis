@@ -59,6 +59,7 @@ class GapOpenParams:
     cost_bps: float = 15.0
     min_close_above_gap_pct: float = 1.0
     min_entry_open_above_gap_pct: float = 0.5
+    max_entry_open_chase_pct: float = 3.0
 
 
 @dataclass(frozen=True)
@@ -454,6 +455,14 @@ def entry_open_clears_gap_high(open_price: float, gap_high: float, params: GapOp
     if gap_high <= 0:
         return False
     return open_price >= gap_high * (1.0 + params.min_entry_open_above_gap_pct / 100.0)
+
+
+def entry_open_within_chase_limit(open_price: float, signal_close: float, params: GapOpenParams) -> bool:
+    """Return whether the next open has not chased more than the allowed gap-up."""
+    if signal_close <= 0:
+        return False
+    chase_pct = (open_price / signal_close - 1.0) * 100.0
+    return chase_pct <= params.max_entry_open_chase_pct
 
 
 def _volume_expanded(bars: Sequence[Bar], index: int, params: GapOpenParams) -> bool:

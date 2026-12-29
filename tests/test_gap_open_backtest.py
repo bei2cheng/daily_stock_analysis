@@ -45,6 +45,21 @@ def test_backtest_skips_buy_when_next_open_is_near_gap_high() -> None:
     assert result.skipped_no_bar == 0
 
 
+def test_backtest_skips_buy_when_next_open_chases_more_than_three_percent() -> None:
+    rows = _bottom_history()
+    prev_high = rows[-1]["high"]
+    gap_high = prev_high + 0.18
+    signal_close = prev_high + 0.42
+    rows.append(_bar(prev_high + 0.25, prev_high + 0.55, gap_high, signal_close, 1800))
+    chase_open = signal_close * 1.031
+    rows.append(_bar(chase_open, chase_open + 0.10, gap_high + 0.20, chase_open + 0.04, 1400))
+    result = backtest_symbol("600000", rows, STRATEGY_AGGRESSIVE)
+    assert result.trade_count == 0
+    assert result.signal_count == 1
+    assert result.skipped_limit_up == 0
+    assert result.skipped_no_bar == 0
+
+
 def test_backtest_holds_twenty_sessions_when_gap_high_holds() -> None:
     rows = _bottom_history()
     prev_high = rows[-1]["high"]
@@ -177,6 +192,11 @@ def test_backtest_report_lists_each_trade_date_and_price() -> None:
     assert f"{trade.entry_price:.2f}" in markdown
     assert f"{trade.exit_price:.2f}" in markdown
     assert "跌破缺口上沿" in markdown
+    assert "交易股票数" in markdown
+    assert "候选股票数" in markdown
+    assert "交易占比" in markdown
+    assert "| gap_open_aggressive | 1 |" in markdown
+    assert "| 1 | 1 | 100.00% |" in markdown
 
 
 def test_compact_trade_dates_are_normalized() -> None:
