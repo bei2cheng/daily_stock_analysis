@@ -13,6 +13,7 @@ from src.services.gap_open_backtest_service import (
     render_gap_backtest_report,
     render_gap_trade_alert_message,
     run_gap_backtest,
+    write_gap_backtest_summary,
 )
 from src.services.screening.daily import _configure_tushare_client
 from tests.test_gap_open_strategy import _bar, _bottom_history
@@ -241,6 +242,61 @@ def test_backtest_report_lists_each_trade_date_and_price() -> None:
     assert "| 1 | 1 | 100.00% |" in markdown
 
 
+def test_gap_backtest_summary_keeps_strategy_rows_without_symbol_details(tmp_path) -> None:
+    older = """# 底部跳空高开规则回测
+
+## 规则摘要
+
+- 相对底部回看：60 日
+
+## 分策略结果
+
+| 策略 | 交易次数 | 胜率 | 平均收益 | 中位收益 | 盈亏比 | 涨停买不进 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| gap_open_aggressive | 10 | 20.00% | 1.00% | -1.00% | 1.10 | 0 |
+| gap_shrink_pullback | 8 | 25.00% | 2.00% | -0.50% | 1.20 | 0 |
+
+## 分股票明细
+
+### 600000 浦发银行
+"""
+    newer = """# 底部跳空高开规则回测
+
+## 规则摘要
+
+- 相对底部回看：60 日
+- 成本：双边合计 15.0 bp
+
+## 分策略结果
+
+| 策略 | 交易次数 | 胜率 | 平均收益 | 中位收益 | 盈亏比 | 涨停买不进 | 交易股票数 | 候选股票数 | 交易占比 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| gap_open_aggressive | 12 | 30.00% | 3.00% | -0.80% | 1.50 | 1 | 6 | 7 | 85.71% |
+| gap_shrink_pullback | 9 | 33.33% | 2.50% | -0.40% | 1.40 | 0 | 5 | 5 | 100.00% |
+
+## 分股票明细
+
+### 600519 贵州茅台
+"""
+    (tmp_path / "gap_backtest_20261227.md").write_text(older, encoding="utf-8")
+    (tmp_path / "gap_backtest_20261229.md").write_text(newer, encoding="utf-8")
+    (tmp_path / "gap_backtest_summary.md").write_text("stale", encoding="utf-8")
+    summary_path = write_gap_backtest_summary(tmp_path)
+    markdown = summary_path.read_text(encoding="utf-8")
+    assert summary_path.name == "gap_backtest_summary.md"
+    assert "## 分股票明细" not in markdown
+    assert "### 600000" not in markdown
+    assert "### 600519" not in markdown
+    assert "- 成本：双边合计 15.0 bp" in markdown
+    table_rows = [line for line in markdown.splitlines() if line.startswith("| 2026-")]
+    assert table_rows == [
+        "| 2026-12-29 | gap_shrink_pullback | 9 | 33.33% | 2.50% | -0.40% | 1.40 | 0 | 5 | 5 | 100.00% |",
+        "| 2026-12-27 | gap_shrink_pullback | 8 | 25.00% | 2.00% | -0.50% | 1.20 | 0 | - | - | - |",
+        "| 2026-12-29 | gap_open_aggressive | 12 | 30.00% | 3.00% | -0.80% | 1.50 | 1 | 6 | 7 | 85.71% |",
+        "| 2026-12-27 | gap_open_aggressive | 10 | 20.00% | 1.00% | -1.00% | 1.10 | 0 | - | - | - |",
+    ]
+
+
 def test_compact_trade_dates_are_normalized() -> None:
     from src.core.gap_open_strategy import bars_from_history
 
@@ -430,6 +486,10 @@ def test_gap_backtest_drops_bars_after_completed_session(tmp_path, monkeypatch) 
     assert trade.exit_date == completed
     assert "2099-01-02" not in report.markdown
     assert trade.exit_price != 1.0
+    summary = (tmp_path / "gap_backtest_summary.md").read_text(encoding="utf-8")
+    assert "## 分策略结果" in summary
+    assert "## 分股票明细" not in summary
+    assert "| 日期 | 策略 |" in summary
 
 
 def test_gap_backtest_report_fills_missing_index_name_from_snapshot(tmp_path, monkeypatch) -> None:
