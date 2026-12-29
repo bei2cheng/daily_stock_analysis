@@ -3,6 +3,8 @@
 
 from datetime import date, timedelta
 
+import pandas as pd
+
 from src.core.gap_open_backtest import backtest_symbol, classify_hold_trend
 from src.core.gap_open_strategy import bars_from_history
 from src.core.gap_open_strategy import STRATEGY_AGGRESSIVE, GapOpenParams
@@ -12,6 +14,7 @@ from src.services.gap_open_backtest_service import (
     render_gap_trade_alert_message,
     run_gap_backtest,
 )
+from src.services.screening.daily import _configure_tushare_client
 from tests.test_gap_open_strategy import _bar, _bottom_history
 
 
@@ -28,6 +31,18 @@ def test_aggressive_backtest_enters_next_open_and_stops_on_gap_break() -> None:
     assert trade.entry_price == prev_high + 0.44
     assert trade.exit_reason == "gap_stop"
     assert trade.return_pct < 0
+
+
+def test_backtest_skips_buy_when_next_open_is_near_gap_high() -> None:
+    rows = _bottom_history()
+    prev_high = rows[-1]["high"]
+    gap_high = prev_high + 0.18
+    rows.append(_bar(prev_high + 0.25, prev_high + 0.55, gap_high, prev_high + 0.42, 1800))
+    rows.append(_bar(gap_high + 0.02, gap_high + 0.20, gap_high + 0.01, gap_high + 0.10, 1400))
+    result = backtest_symbol("600000", rows, STRATEGY_AGGRESSIVE)
+    assert result.trade_count == 0
+    assert result.skipped_limit_up == 0
+    assert result.skipped_no_bar == 0
 
 
 def test_backtest_holds_twenty_sessions_when_gap_high_holds() -> None:
@@ -84,7 +99,7 @@ def test_downtrend_exits_when_close_gain_exceeds_five_percent() -> None:
     prev_high = rows[-1]["high"]
     gap_high = prev_high + 0.10
     rows.append(_bar(prev_high + 0.16, prev_high + 0.30, gap_high, prev_high + 0.22, 1800))
-    entry_open = gap_high + 0.02
+    entry_open = gap_high + 0.06
     profit_close = entry_open * 1.051
     rows.append(_bar(entry_open, entry_open + 0.02, gap_high + 0.01, entry_open, 1200))
     rows.append(_bar(entry_open, profit_close + 0.01, gap_high + 0.01, profit_close, 1200))
@@ -304,3 +319,77 @@ def test_gap_backtest_sends_reminder_only_when_latest_session_has_trade(tmp_path
         notifier=_Notifier(),
     )
     assert sent == []
+
+
+def test_gap_backtest_drops_bars_after_completed_session(tmp_path, monkeypatch) -> None:
+    rows, signal_day = _dated_aggressive_rows(include_next_bar=True)
+    completed = rows[-1]["date"]
+    partial = dict(rows[-1])
+    partial["date"] = "2099-01-02"
+    partial["close"] = 1.0
+    history = pd.DataFrame(rows + [partial])
+
+    monkeypatch.setattr("src.services.gap_open_backtest_service.REPORT_DIR", tmp_path)
+    monkeypatch.setattr(
+        "src.services.gap_open_backtest_service.latest_cn_session_date",
+        lambda: completed,
+    )
+    report = run_gap_backtest(
+        strategies=[STRATEGY_AGGRESSIVE],
+        codes=["600000"],
+        history_fetcher=lambda code, lookback_days=500, source="auto": history,
+        send_notification=False,
+        session_date=signal_day,
+    )
+    trade = report.results[0].trades[0]
+    assert trade.exit_date == completed
+    assert "2099-01-02" not in report.markdown
+    assert trade.exit_price != 1.0
+
+
+def test_gap_backtest_default_fetcher_uses_daily_history_cache(tmp_path, monkeypatch) -> None:
+    rows, signal_day = _dated_aggressive_rows(include_next_bar=False)
+    captured: dict[str, object] = {}
+
+    def fake_fetch(code, lookback_days=500, source="auto", cache_dir=None, cache_ttl_seconds=None, retries=2):
+        captured["code"] = code
+        captured["cache_dir"] = cache_dir
+        captured["cache_ttl_seconds"] = cache_ttl_seconds
+        return rows
+
+    class _Config:
+        daily_history_cache_dir = tmp_path / "daily_history"
+        daily_history_cache_ttl_hours = 24
+
+        @classmethod
+        def from_env(cls):
+            return cls()
+
+    monkeypatch.setattr("src.services.gap_open_backtest_service.REPORT_DIR", tmp_path)
+    monkeypatch.setattr("src.services.gap_open_backtest_service.ScreeningConfig", _Config)
+    monkeypatch.setattr("src.services.gap_open_backtest_service.fetch_daily_history", fake_fetch)
+    monkeypatch.setattr(
+        "src.services.gap_open_backtest_service.latest_cn_session_date",
+        lambda: signal_day,
+    )
+    run_gap_backtest(
+        strategies=[STRATEGY_AGGRESSIVE],
+        codes=["600000"],
+        send_notification=False,
+        session_date=signal_day,
+    )
+    assert captured["code"] == "600000"
+    assert captured["cache_dir"] == tmp_path / "daily_history"
+    assert captured["cache_ttl_seconds"] == 24 * 3600
+
+
+def test_screening_tushare_client_uses_timeout_env(monkeypatch) -> None:
+    class _Pro:
+        pass
+
+    monkeypatch.setenv("TUSHARE_TIMEOUT_SEC", "10")
+    monkeypatch.setenv("TUSHARE_HTTP_URL", "https://example.test")
+    pro = _Pro()
+    _configure_tushare_client(pro, token="token")
+    assert pro._DataApi__timeout == 10
+    assert pro._DataApi__http_url == "https://example.test"

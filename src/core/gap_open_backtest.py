@@ -13,6 +13,7 @@ from src.core.gap_open_strategy import (
     GapSignal,
     bars_from_history,
     detect_signal_at,
+    entry_open_clears_gap_high,
 )
 
 
@@ -100,7 +101,7 @@ def backtest_symbol(
         if trade is None:
             if skip_reason == "limit_up":
                 result.skipped_limit_up += 1
-            else:
+            elif skip_reason != "weak_open":
                 result.skipped_no_bar += 1
             continue
         result.trades.append(trade)
@@ -130,6 +131,8 @@ def _simulate_trade(
     prev_close = bars[signal.index].close
     if _is_limit_up_locked(code, prev_close, entry_bar):
         return None, "limit_up"
+    if not entry_open_clears_gap_high(entry_bar.open, signal.gap_high, params):
+        return None, "weak_open"
 
     entry_price = entry_bar.open
     last_index = min(len(bars) - 1, entry_index + params.hold_days - 1)

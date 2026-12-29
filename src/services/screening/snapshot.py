@@ -910,6 +910,16 @@ def _configure_tushare_client(pro: object, *, token: str) -> None:
     except Exception:
         pass
 
+    timeout_raw = get_screening_env_value("TUSHARE_TIMEOUT_SEC", "30").strip()
+    try:
+        timeout_sec = int(float(timeout_raw)) if timeout_raw else 30
+    except ValueError:
+        timeout_sec = 30
+    try:
+        setattr(pro, "_DataApi__timeout", max(1, timeout_sec))
+    except Exception:
+        pass
+
 
 def _resolve_tushare_trade_date(pro) -> str:
     """Return the latest open trade date for Tushare requests."""

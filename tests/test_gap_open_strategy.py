@@ -43,6 +43,15 @@ def test_aggressive_gap_requires_bottom_and_volume() -> None:
     assert detect_signal_at(bars, len(bars) - 1, STRATEGY_AGGRESSIVE) is not None
 
 
+def test_aggressive_gap_requires_close_clearly_above_gap_high() -> None:
+    rows = _bottom_history()
+    prev_high = rows[-1]["high"]
+    gap_high = prev_high + 0.18
+    rows.append(_bar(prev_high + 0.25, prev_high + 0.55, gap_high, gap_high + 0.04, 1800))
+    bars = bars_from_history(rows)
+    assert detect_signal_at(bars, len(bars) - 1, STRATEGY_AGGRESSIVE) is None
+
+
 def test_high_position_gap_with_lower_shadow_is_exit_not_long() -> None:
     rows = []
     price = 8.0

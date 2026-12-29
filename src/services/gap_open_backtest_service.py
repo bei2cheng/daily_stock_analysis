@@ -3,23 +3,31 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date
 import logging
 from pathlib import Path
-from typing import Callable, Iterable, Sequence
+from typing import Callable, Sequence
 
 from src.core.gap_open_backtest import GapBacktestResult, GapTrade, backtest_symbol, merge_results
-from src.core.gap_open_strategy import GAP_STRATEGIES, GapOpenParams, bars_from_history, detect_signal_at
+from src.core.gap_open_strategy import (
+    GAP_STRATEGIES,
+    GapOpenParams,
+    bars_from_history,
+    detect_signal_at,
+    entry_open_clears_gap_high,
+)
 from src.core.trading_calendar import build_market_phase_context
 from src.services.screening.config import Config as ScreeningConfig
-from src.services.screening.daily import fetch_daily_history
+from src.services.screening.daily import _truncate_daily_history_to_date, fetch_daily_history
 from src.services.screening.snapshot import fetch_snapshot_with_fallback
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_UNIVERSE_SIZE = 80
 DEFAULT_LOOKBACK_DAYS = 500
+DEFAULT_HISTORY_WORKERS = 4
 REPORT_DIR = Path("reports")
 
 
@@ -48,20 +56,28 @@ def run_gap_backtest(
     params = GapOpenParams()
     selected = _normalize_strategies(strategies)
     universe = _resolve_universe(codes, universe_size, snapshot_fetcher)
-    fetch_history = history_fetcher or fetch_daily_history
+    completed_session = latest_cn_session_date()
+    fetch_history = history_fetcher or _build_default_history_fetcher()
+    logger.info(
+        "Gap backtest universe ready: size=%s strategies=%s session=%s",
+        len(universe),
+        ",".join(selected),
+        completed_session,
+    )
 
     per_strategy: dict[str, list[GapBacktestResult]] = {name: [] for name in selected}
     per_symbol: dict[str, list[GapBacktestResult]] = {}
     histories: dict[str, object] = {}
     failed: list[str] = []
+    loaded = _load_universe_histories(
+        universe,
+        fetch_history=fetch_history,
+        lookback_days=lookback_days,
+        completed_session=completed_session,
+    )
     for code in universe:
-        try:
-            history = fetch_history(code, lookback_days=lookback_days, source="auto")
-        except Exception as exc:
-            logger.warning("Gap backtest history fetch failed for %s: %s", code, exc)
-            failed.append(code)
-            continue
-        if history is None or getattr(history, "empty", False):
+        history = loaded.get(code)
+        if history is None:
             failed.append(code)
             continue
         histories[code] = history
@@ -85,7 +101,7 @@ def run_gap_backtest(
         len(failed),
         report_path,
     )
-    alert_session = session_date or latest_cn_session_date()
+    alert_session = session_date or completed_session
     alerts = collect_gap_trade_alerts(histories, per_symbol, selected, params, alert_session)
     _notify_gap_trade_alerts(alerts, alert_session, send_notification, notifier)
     return GapBacktestReport(
@@ -121,6 +137,7 @@ def render_gap_backtest_report(
         f"- 趋势不明：持有满 {params.unclear_hold_days} 日后，若当日仍不明则卖出；此前转为向上可继续持有",
         f"- 趋势向下：收盘相对买入价涨超 {params.down_take_profit_pct:.0f}% 或持有满 {params.down_hold_days} 日卖出",
         f"- 趋势标准：收盘价与 M{params.trend_ma_period} 及该均线 {params.trend_slope_days} 日方向",
+        f"- 买入过滤：底部跳空当日要求信号日收盘高于缺口上沿至少 {params.min_close_above_gap_pct:.1f}%；次日开盘高于缺口上沿不足 {params.min_entry_open_above_gap_pct:.1f}% 则放弃买入",
         f"- 止损：最低价跌破缺口上沿，不受趋势和持有天数限制",
         f"- 成本：双边合计 {params.cost_bps:.1f} bp",
         f"- 样本股票数：{len(universe)}",
@@ -160,6 +177,101 @@ def latest_cn_session_date() -> str:
     return context.effective_daily_bar_date.isoformat()
 
 
+def _build_default_history_fetcher() -> Callable[..., object]:
+    screening_config = ScreeningConfig.from_env()
+    cache_ttl_hours = screening_config.daily_history_cache_ttl_hours
+    cache_dir = screening_config.daily_history_cache_dir
+    cache_ttl_seconds = cache_ttl_hours * 3600 if cache_ttl_hours > 0 else 0
+
+    def _fetch(code: str, *, lookback_days: int, source: str = "auto") -> object:
+        return fetch_daily_history(
+            code,
+            lookback_days=lookback_days,
+            source=source,
+            cache_dir=cache_dir,
+            cache_ttl_seconds=cache_ttl_seconds,
+        )
+
+    return _fetch
+
+
+def _load_universe_histories(
+    universe: Sequence[str],
+    *,
+    fetch_history: Callable[..., object],
+    lookback_days: int,
+    completed_session: str,
+) -> dict[str, object]:
+    loaded: dict[str, object] = {}
+    total = len(universe)
+    workers = 1 if total <= 1 else min(DEFAULT_HISTORY_WORKERS, total)
+
+    def _fetch_one(code: str) -> tuple[str, object | None]:
+        try:
+            history = fetch_history(code, lookback_days=lookback_days, source="auto")
+        except Exception as exc:
+            logger.warning("Gap backtest history fetch failed for %s: %s", code, exc)
+            return code, None
+        history = _trim_history_to_completed_session(history, completed_session)
+        if _history_is_empty(history):
+            return code, None
+        return code, history
+
+    done = 0
+    if workers == 1:
+        for code in universe:
+            fetched_code, history = _fetch_one(code)
+            done += 1
+            logger.info("Gap backtest history progress: done=%s/%s code=%s", done, total, fetched_code)
+            if history is not None:
+                loaded[fetched_code] = history
+        return loaded
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(_fetch_one, code) for code in universe]
+        for future in as_completed(futures):
+            code, history = future.result()
+            done += 1
+            logger.info("Gap backtest history progress: done=%s/%s code=%s", done, total, code)
+            if history is not None:
+                loaded[code] = history
+    return loaded
+
+
+def _trim_history_to_completed_session(history: object, completed_session: str) -> object:
+    """Drop bars after the last completed session so intraday partial bars stay out."""
+    if history is None or not completed_session:
+        return history
+    max_bar_date = date.fromisoformat(completed_session)
+    if hasattr(history, "columns"):
+        return _truncate_daily_history_to_date(history, max_bar_date=max_bar_date)
+    if isinstance(history, list):
+        trimmed = []
+        for row in history:
+            if not isinstance(row, dict):
+                trimmed.append(row)
+                continue
+            raw = str(row.get("date") or row.get("trade_date") or row.get("日期") or "").strip()
+            digits = raw.replace("-", "").replace("/", "")[:8]
+            if len(digits) == 8 and digits.isdigit():
+                bar_date = f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
+                if bar_date > completed_session:
+                    continue
+            trimmed.append(row)
+        return trimmed
+    return history
+
+
+def _history_is_empty(history: object) -> bool:
+    if history is None:
+        return True
+    if getattr(history, "empty", False):
+        return True
+    if isinstance(history, list) and not history:
+        return True
+    return False
+
+
 def collect_gap_trade_alerts(
     histories: dict[str, object],
     per_symbol: dict[str, Sequence[GapBacktestResult]],
@@ -190,6 +302,8 @@ def collect_gap_trade_alerts(
             if signal is None:
                 continue
             next_bar = bars[session_index + 1] if session_index + 1 < len(bars) else None
+            if next_bar is not None and not entry_open_clears_gap_high(next_bar.open, signal.gap_high, params):
+                continue
             alerts.append(
                 {
                     "kind": "buy_signal",

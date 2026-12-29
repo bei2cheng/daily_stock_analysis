@@ -57,6 +57,8 @@ class GapOpenParams:
     trend_ma_period: int = 20
     trend_slope_days: int = 5
     cost_bps: float = 15.0
+    min_close_above_gap_pct: float = 1.0
+    min_entry_open_above_gap_pct: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -276,6 +278,8 @@ def _detect_aggressive(
     event = gap_event_at(bars, index, params)
     if event is None or not is_relative_bottom(bars, index, params):
         return None
+    if not close_clears_gap_high(bars[index].close, event.gap_high, params):
+        return None
     return GapSignal(
         strategy=STRATEGY_AGGRESSIVE,
         index=index,
@@ -436,6 +440,20 @@ def _is_dry_volume(bars: Sequence[Bar], index: int, params: GapOpenParams) -> bo
         return False
     rank = max(0, min(len(volumes) - 1, int(round((params.dry_volume_percentile / 100.0) * (len(volumes) - 1)))))
     return bars[index].volume <= volumes[rank]
+
+
+def close_clears_gap_high(close: float, gap_high: float, params: GapOpenParams) -> bool:
+    """Return whether the signal close sits clearly above the gap high."""
+    if gap_high <= 0:
+        return False
+    return close >= gap_high * (1.0 + params.min_close_above_gap_pct / 100.0)
+
+
+def entry_open_clears_gap_high(open_price: float, gap_high: float, params: GapOpenParams) -> bool:
+    """Return whether the next open is still far enough above the gap high to buy."""
+    if gap_high <= 0:
+        return False
+    return open_price >= gap_high * (1.0 + params.min_entry_open_above_gap_pct / 100.0)
 
 
 def _volume_expanded(bars: Sequence[Bar], index: int, params: GapOpenParams) -> bool:
