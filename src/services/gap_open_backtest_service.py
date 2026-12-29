@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import date
 import logging
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Mapping, Sequence
 
 from src.core.gap_open_backtest import GapBacktestResult, GapTrade, backtest_symbol, merge_results
 from src.core.gap_open_strategy import (
@@ -18,8 +18,11 @@ from src.core.gap_open_strategy import (
     detect_signal_at,
     entry_open_clears_gap_high,
     entry_open_within_chase_limit,
+    should_skip_climax_gap_open,
 )
 from src.core.trading_calendar import build_market_phase_context
+from src.data.stock_index_loader import get_index_stock_name
+from src.data.stock_mapping import lookup_static_stock_name
 from src.services.screening.config import Config as ScreeningConfig
 from src.services.screening.daily import _truncate_daily_history_to_date, fetch_daily_history
 from src.services.screening.snapshot import fetch_snapshot_with_fallback
@@ -90,7 +93,15 @@ def run_gap_backtest(
         per_symbol[code] = symbol_results
 
     results = [merge_results(strategy, per_strategy[strategy]) for strategy in selected]
-    markdown = render_gap_backtest_report(universe, results, failed, params, per_symbol=per_symbol)
+    names = _resolve_stock_names(universe, snapshot_fetcher)
+    markdown = render_gap_backtest_report(
+        universe,
+        results,
+        failed,
+        params,
+        per_symbol=per_symbol,
+        names=names,
+    )
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     as_of = date.today()
     report_path = REPORT_DIR / f"gap_backtest_{as_of:%Y%m%d}.md"
@@ -121,6 +132,7 @@ def render_gap_backtest_report(
     failed_codes: Sequence[str],
     params: GapOpenParams,
     per_symbol: dict[str, Sequence[GapBacktestResult]] | None = None,
+    names: Mapping[str, str] | None = None,
 ) -> str:
     lines = [
         "# 底部跳空高开规则回测",
@@ -138,7 +150,7 @@ def render_gap_backtest_report(
         f"- 趋势不明：持有满 {params.unclear_hold_days} 日后，若当日仍不明则卖出；此前转为向上可继续持有",
         f"- 趋势向下：收盘相对买入价涨超 {params.down_take_profit_pct:.0f}% 或持有满 {params.down_hold_days} 日卖出",
         f"- 趋势标准：收盘价与 M{params.trend_ma_period} 及该均线 {params.trend_slope_days} 日方向",
-        f"- 买入过滤：底部跳空当日要求信号日收盘高于缺口上沿至少 {params.min_close_above_gap_pct:.1f}%；次日开盘高于缺口上沿不足 {params.min_entry_open_above_gap_pct:.1f}% 则放弃买入；次日开盘相对信号日收盘涨超 {params.max_entry_open_chase_pct:.1f}% 则放弃买入",
+        f"- 买入过滤：底部跳空当日要求信号日收盘高于缺口上沿至少 {params.min_close_above_gap_pct:.1f}%；次日开盘高于缺口上沿不足 {params.min_entry_open_above_gap_pct:.1f}% 则放弃买入；次日开盘相对信号日收盘涨超 {params.max_entry_open_chase_pct:.1f}% 则放弃买入；信号日放量超过 {params.max_signal_volume_expand_ratio:.1f} 倍且次日高开则放弃买入",
         f"- 止损：最低价跌破缺口上沿，不受趋势和持有天数限制",
         f"- 成本：双边合计 {params.cost_bps:.1f} bp",
         f"- 样本股票数：{len(universe)}",
@@ -167,7 +179,7 @@ def render_gap_backtest_report(
                 ratio=_pct((traded_stocks / candidate_stocks) if candidate_stocks else None, scale=100.0),
             )
         )
-    lines.extend(_render_symbol_sections(universe, results, failed_codes, per_symbol))
+    lines.extend(_render_symbol_sections(universe, results, failed_codes, per_symbol, names))
     if failed_codes:
         lines.extend(["", "## 取数失败", "", ", ".join(failed_codes[:30])])
         if len(failed_codes) > 30:
@@ -315,6 +327,13 @@ def collect_gap_trade_alerts(
             if next_bar is not None and not entry_open_within_chase_limit(
                 next_bar.open,
                 bars[session_index].close,
+                params,
+            ):
+                continue
+            if next_bar is not None and should_skip_climax_gap_open(
+                bars,
+                session_index,
+                next_bar.open,
                 params,
             ):
                 continue
@@ -488,17 +507,78 @@ _EXIT_REASON_LABELS = {
 }
 
 
+def _resolve_stock_names(
+    universe: Sequence[str],
+    snapshot_fetcher: Callable[..., object] | None = None,
+) -> dict[str, str]:
+    names: dict[str, str] = {}
+    missing: list[str] = []
+    for code in universe:
+        name = str(get_index_stock_name(code) or lookup_static_stock_name(code) or "").strip()
+        if name and name != code:
+            names[code] = name
+        else:
+            missing.append(code)
+    if missing:
+        names.update(_snapshot_stock_names(missing, snapshot_fetcher))
+    return names
+
+
+def _snapshot_stock_names(
+    codes: Sequence[str],
+    snapshot_fetcher: Callable[..., object] | None,
+) -> dict[str, str]:
+    try:
+        if snapshot_fetcher is None:
+            screening_config = ScreeningConfig.from_env()
+            snapshot = fetch_snapshot_with_fallback(
+                screening_config.snapshot_source_priority,
+                fallback_snapshot_path=screening_config.fallback_snapshot_path,
+                fallback_max_age_hours=screening_config.snapshot_fallback_max_age_hours,
+                cache_ttl_seconds=screening_config.snapshot_cache_ttl_seconds,
+            )
+        else:
+            snapshot = snapshot_fetcher()
+    except Exception as exc:
+        logger.warning("Gap backtest stock name snapshot failed: %s", exc)
+        return {}
+    if snapshot is None or getattr(snapshot, "empty", True):
+        return {}
+    if "code" not in snapshot.columns or "name" not in snapshot.columns:
+        return {}
+    wanted = {str(code).zfill(6) if str(code).isdigit() else str(code) for code in codes}
+    names: dict[str, str] = {}
+    for raw_code, raw_name in zip(snapshot["code"].astype(str), snapshot["name"].astype(str)):
+        code = raw_code.zfill(6) if raw_code.isdigit() else raw_code
+        name = str(raw_name or "").strip()
+        if code in wanted and name and name != code:
+            names[code] = name
+    return names
+
+
+def _symbol_heading(code: str, names: Mapping[str, str] | None) -> str:
+    name = ""
+    if names:
+        name = str(names.get(code) or "").strip()
+    if not name:
+        name = str(get_index_stock_name(code) or lookup_static_stock_name(code) or "").strip()
+    if name and name != code:
+        return f"### {code} {name}"
+    return f"### {code}"
+
+
 def _render_symbol_sections(
     universe: Sequence[str],
     results: Sequence[GapBacktestResult],
     failed_codes: Sequence[str],
     per_symbol: dict[str, Sequence[GapBacktestResult]] | None,
+    names: Mapping[str, str] | None = None,
 ) -> list[str]:
     lines = ["", "## 分股票明细", ""]
     failed = set(failed_codes)
     grouped = per_symbol or _group_results_by_symbol(results)
     for code in universe:
-        lines.append(f"### {code}")
+        lines.append(_symbol_heading(code, names))
         lines.append("")
         if code in failed:
             lines.append("取数失败，未回测。")

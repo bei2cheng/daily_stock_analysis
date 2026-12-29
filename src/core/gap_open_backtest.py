@@ -15,6 +15,7 @@ from src.core.gap_open_strategy import (
     detect_signal_at,
     entry_open_clears_gap_high,
     entry_open_within_chase_limit,
+    should_skip_climax_gap_open,
 )
 
 
@@ -104,7 +105,7 @@ def backtest_symbol(
         if trade is None:
             if skip_reason == "limit_up":
                 result.skipped_limit_up += 1
-            elif skip_reason not in {"weak_open", "chase_open"}:
+            elif skip_reason not in {"weak_open", "chase_open", "climax_gap_open"}:
                 result.skipped_no_bar += 1
             continue
         result.trades.append(trade)
@@ -139,6 +140,8 @@ def _simulate_trade(
         return None, "weak_open"
     if not entry_open_within_chase_limit(entry_bar.open, prev_close, params):
         return None, "chase_open"
+    if should_skip_climax_gap_open(bars, signal.index, entry_bar.open, params):
+        return None, "climax_gap_open"
 
     entry_price = entry_bar.open
     last_index = min(len(bars) - 1, entry_index + params.hold_days - 1)

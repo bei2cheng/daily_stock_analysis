@@ -60,6 +60,7 @@ class GapOpenParams:
     min_close_above_gap_pct: float = 1.0
     min_entry_open_above_gap_pct: float = 0.5
     max_entry_open_chase_pct: float = 3.0
+    max_signal_volume_expand_ratio: float = 3.0
 
 
 @dataclass(frozen=True)
@@ -463,6 +464,36 @@ def entry_open_within_chase_limit(open_price: float, signal_close: float, params
         return False
     chase_pct = (open_price / signal_close - 1.0) * 100.0
     return chase_pct <= params.max_entry_open_chase_pct
+
+
+def signal_volume_exceeds_climax(bars: Sequence[Bar], index: int, params: GapOpenParams) -> bool:
+    """Return whether the signal-day volume is more than the climax multiple of the prior day."""
+    if index <= 0 or index >= len(bars):
+        return False
+    prev_volume = bars[index - 1].volume
+    if prev_volume <= 0:
+        return False
+    return bars[index].volume > prev_volume * params.max_signal_volume_expand_ratio
+
+
+def entry_open_gaps_up(open_price: float, signal_close: float) -> bool:
+    """Return whether the next session opens above the signal-day close."""
+    return signal_close > 0 and open_price > signal_close
+
+
+def should_skip_climax_gap_open(
+    bars: Sequence[Bar],
+    signal_index: int,
+    open_price: float,
+    params: GapOpenParams,
+) -> bool:
+    """Skip the buy when a climax-volume signal is followed by a gap-up open."""
+    if signal_index < 0 or signal_index >= len(bars):
+        return False
+    return signal_volume_exceeds_climax(bars, signal_index, params) and entry_open_gaps_up(
+        open_price,
+        bars[signal_index].close,
+    )
 
 
 def _volume_expanded(bars: Sequence[Bar], index: int, params: GapOpenParams) -> bool:

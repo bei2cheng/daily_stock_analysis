@@ -45,6 +45,46 @@ def test_backtest_skips_buy_when_next_open_is_near_gap_high() -> None:
     assert result.skipped_no_bar == 0
 
 
+def _aggressive_signal_rows(*, signal_volume: float, next_open: float) -> list[dict]:
+    rows = _bottom_history()
+    prev_high = rows[-1]["high"]
+    gap_high = prev_high + 0.18
+    signal_close = prev_high + 0.42
+    rows.append(_bar(prev_high + 0.25, prev_high + 0.55, gap_high, signal_close, signal_volume))
+    rows.append(_bar(next_open, next_open + 0.10, gap_high + 0.20, next_open + 0.04, 1400))
+    rows.append(_bar(next_open + 0.02, next_open + 0.08, gap_high + 0.10, next_open + 0.03, 1300))
+    return rows
+
+
+def test_backtest_skips_buy_when_climax_volume_is_followed_by_gap_up() -> None:
+    prev_high = _bottom_history()[-1]["high"]
+    signal_close = prev_high + 0.42
+    history = _aggressive_signal_rows(signal_volume=3100, next_open=signal_close * 1.01)
+    result = backtest_symbol("600000", history, STRATEGY_AGGRESSIVE)
+    assert result.trade_count == 0
+    assert result.signal_count == 1
+    assert result.skipped_limit_up == 0
+    assert result.skipped_no_bar == 0
+
+
+def test_backtest_keeps_climax_volume_when_next_open_does_not_gap_up() -> None:
+    prev_high = _bottom_history()[-1]["high"]
+    signal_close = prev_high + 0.42
+    history = _aggressive_signal_rows(signal_volume=3100, next_open=signal_close)
+    result = backtest_symbol("600000", history, STRATEGY_AGGRESSIVE)
+    assert result.trade_count == 1
+    assert result.trades[0].entry_price == signal_close
+
+
+def test_backtest_keeps_gap_up_when_signal_volume_is_not_above_three_times() -> None:
+    prev_high = _bottom_history()[-1]["high"]
+    signal_close = prev_high + 0.42
+    history = _aggressive_signal_rows(signal_volume=3000, next_open=signal_close * 1.01)
+    result = backtest_symbol("600000", history, STRATEGY_AGGRESSIVE)
+    assert result.trade_count == 1
+    assert result.trades[0].entry_price == signal_close * 1.01
+
+
 def test_backtest_skips_buy_when_next_open_chases_more_than_three_percent() -> None:
     rows = _bottom_history()
     prev_high = rows[-1]["high"]
@@ -184,9 +224,10 @@ def test_backtest_report_lists_each_trade_date_and_price() -> None:
         [],
         GapOpenParams(),
         per_symbol={"600000": [result]},
+        names={"600000": "浦发银行"},
     )
     assert "## 分股票明细" in markdown
-    assert "### 600000" in markdown
+    assert "### 600000 浦发银行" in markdown
     assert trade.entry_date in markdown
     assert trade.exit_date in markdown
     assert f"{trade.entry_price:.2f}" in markdown
@@ -195,6 +236,7 @@ def test_backtest_report_lists_each_trade_date_and_price() -> None:
     assert "交易股票数" in markdown
     assert "候选股票数" in markdown
     assert "交易占比" in markdown
+    assert "信号日放量超过 3.0 倍且次日高开则放弃买入" in markdown
     assert "| gap_open_aggressive | 1 |" in markdown
     assert "| 1 | 1 | 100.00% |" in markdown
 
@@ -230,6 +272,29 @@ def _dated_aggressive_rows(*, include_next_bar: bool) -> tuple[list[dict], str]:
             }
         )
     return rows, signal_day.isoformat()
+
+
+def test_latest_session_buy_alert_skips_climax_volume_gap_up() -> None:
+    rows, signal_day = _dated_aggressive_rows(include_next_bar=False)
+    rows[-1]["volume"] = 3100
+    signal_close = rows[-1]["close"]
+    next_open = signal_close * 1.01
+    rows.append(
+        {
+            **_bar(next_open, next_open + 0.10, rows[-1]["low"] + 0.02, next_open + 0.04, 1400),
+            "date": (date.fromisoformat(signal_day) + timedelta(days=1)).isoformat(),
+        }
+    )
+    result = backtest_symbol("600000", rows, STRATEGY_AGGRESSIVE)
+    alerts = collect_gap_trade_alerts(
+        {"600000": rows},
+        {"600000": [result]},
+        [STRATEGY_AGGRESSIVE],
+        GapOpenParams(),
+        rows[-1]["date"],
+    )
+    assert result.trade_count == 0
+    assert alerts == []
 
 
 def test_latest_session_buy_signal_alert_includes_pending_price() -> None:
@@ -365,6 +430,30 @@ def test_gap_backtest_drops_bars_after_completed_session(tmp_path, monkeypatch) 
     assert trade.exit_date == completed
     assert "2099-01-02" not in report.markdown
     assert trade.exit_price != 1.0
+
+
+def test_gap_backtest_report_fills_missing_index_name_from_snapshot(tmp_path, monkeypatch) -> None:
+    rows, signal_day = _dated_aggressive_rows(include_next_bar=False)
+    snapshot = pd.DataFrame([{"code": "688825", "name": "长鑫科技", "amount": 1.0}])
+
+    monkeypatch.setattr("src.services.gap_open_backtest_service.REPORT_DIR", tmp_path)
+    monkeypatch.setattr(
+        "src.services.gap_open_backtest_service.get_index_stock_name",
+        lambda code: None,
+    )
+    monkeypatch.setattr(
+        "src.services.gap_open_backtest_service.lookup_static_stock_name",
+        lambda code: None,
+    )
+    report = run_gap_backtest(
+        strategies=[STRATEGY_AGGRESSIVE],
+        codes=["688825"],
+        history_fetcher=lambda code, lookback_days=500, source="auto": rows,
+        snapshot_fetcher=lambda: snapshot,
+        send_notification=False,
+        session_date=signal_day,
+    )
+    assert "### 688825 长鑫科技" in report.markdown
 
 
 def test_gap_backtest_default_fetcher_uses_daily_history_cache(tmp_path, monkeypatch) -> None:
