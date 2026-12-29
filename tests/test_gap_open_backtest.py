@@ -297,6 +297,53 @@ def test_gap_backtest_summary_keeps_strategy_rows_without_symbol_details(tmp_pat
     ]
 
 
+def test_gap_backtest_summary_keeps_deleted_day_and_refreshes_updated_day(tmp_path) -> None:
+    older = """# 底部跳空高开规则回测
+
+## 规则摘要
+
+- 相对底部回看：60 日
+
+## 分策略结果
+
+| 策略 | 交易次数 | 胜率 | 平均收益 | 中位收益 | 盈亏比 | 涨停买不进 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| gap_open_aggressive | 10 | 20.00% | 1.00% | -1.00% | 1.10 | 0 |
+"""
+    newer = """# 底部跳空高开规则回测
+
+## 规则摘要
+
+- 相对底部回看：60 日
+- 成本：双边合计 15.0 bp
+
+## 分策略结果
+
+| 策略 | 交易次数 | 胜率 | 平均收益 | 中位收益 | 盈亏比 | 涨停买不进 | 交易股票数 | 候选股票数 | 交易占比 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| gap_open_aggressive | 12 | 30.00% | 3.00% | -0.80% | 1.50 | 1 | 6 | 7 | 85.71% |
+"""
+    updated = newer.replace("| gap_open_aggressive | 12 | 30.00% | 3.00% | -0.80% | 1.50 | 1 | 6 | 7 | 85.71% |",
+                            "| gap_open_aggressive | 15 | 40.00% | 4.00% | -0.20% | 1.80 | 0 | 8 | 8 | 100.00% |")
+    (tmp_path / "gap_backtest_20261227.md").write_text(older, encoding="utf-8")
+    (tmp_path / "gap_backtest_20261229.md").write_text(newer, encoding="utf-8")
+    write_gap_backtest_summary(tmp_path)
+
+    (tmp_path / "gap_backtest_20261227.md").unlink()
+    write_gap_backtest_summary(tmp_path)
+    kept = (tmp_path / "gap_backtest_summary.md").read_text(encoding="utf-8")
+    assert "| 2026-12-27 | gap_open_aggressive | 10 | 20.00% | 1.00% | -1.00% | 1.10 | 0 | - | - | - |" in kept
+    assert "| 2026-12-29 | gap_open_aggressive | 12 | 30.00% | 3.00% | -0.80% | 1.50 | 1 | 6 | 7 | 85.71% |" in kept
+    assert "- 成本：双边合计 15.0 bp" in kept
+
+    (tmp_path / "gap_backtest_20261229.md").write_text(updated, encoding="utf-8")
+    write_gap_backtest_summary(tmp_path)
+    refreshed = (tmp_path / "gap_backtest_summary.md").read_text(encoding="utf-8")
+    assert "| 2026-12-27 | gap_open_aggressive | 10 | 20.00% | 1.00% | -1.00% | 1.10 | 0 | - | - | - |" in refreshed
+    assert "| 2026-12-29 | gap_open_aggressive | 15 | 40.00% | 4.00% | -0.20% | 1.80 | 0 | 8 | 8 | 100.00% |" in refreshed
+    assert "| 2026-12-29 | gap_open_aggressive | 12 |" not in refreshed
+
+
 def test_compact_trade_dates_are_normalized() -> None:
     from src.core.gap_open_strategy import bars_from_history
 

@@ -213,12 +213,16 @@ def write_gap_backtest_summary(report_dir: Path | None = None) -> Path:
     """Rebuild the latest strategy summary from daily gap backtest reports."""
     directory = report_dir or REPORT_DIR
     directory.mkdir(parents=True, exist_ok=True)
-    rows, latest_rules = _collect_daily_strategy_rows(directory)
+    summary_path = directory / SUMMARY_REPORT_NAME
+    existing_rows, existing_rules = _read_existing_summary(summary_path)
+    daily_rows, daily_rules, daily_dates = _collect_daily_strategy_rows(directory)
+    rows = _merge_summary_rows(existing_rows, daily_rows, daily_dates)
+    latest_rules = _select_summary_rules(existing_rows, existing_rules, daily_rules, daily_dates)
     rows.sort(key=lambda item: (item["策略"], item["日期"]), reverse=True)
     lines = [
         "# 底部跳空高开回测汇总",
         "",
-        "本报告汇总 `reports/gap_backtest_YYYYMMDD.md` 中各日最新分策略结果。",
+        "本报告汇总各日最新分策略结果。对应日报存在或更新时，覆盖该日汇总行；日报删除后，已写入的该日结果继续保留。",
         "同一天多次回测时，只保留当日最后一次日报。结果仅用于研究，不构成投资建议。",
         "",
     ]
@@ -238,16 +242,57 @@ def write_gap_backtest_summary(report_dir: Path | None = None) -> Path:
     else:
         lines.append("| " + " | ".join("-" for _ in _SUMMARY_COLUMNS) + " |")
     lines.append("")
-    summary_path = directory / SUMMARY_REPORT_NAME
     summary_path.write_text("\n".join(lines), encoding="utf-8")
     logger.info("Gap backtest summary updated: rows=%s report=%s", len(rows), summary_path)
     return summary_path
 
 
-def _collect_daily_strategy_rows(report_dir: Path) -> tuple[list[dict[str, str]], list[str]]:
+def _read_existing_summary(summary_path: Path) -> tuple[list[dict[str, str]], list[str]]:
+    if not summary_path.exists():
+        return [], []
+    try:
+        text = summary_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        logger.warning("Gap backtest summary unreadable: path=%s error=%s", summary_path, exc)
+        return [], []
+    return _parse_strategy_result_rows(text), _parse_rule_summary(text)
+
+
+def _merge_summary_rows(
+    existing_rows: Sequence[dict[str, str]],
+    daily_rows: Sequence[dict[str, str]],
+    daily_dates: set[str],
+) -> list[dict[str, str]]:
+    merged = {
+        (row["日期"], row["策略"]): row
+        for row in existing_rows
+        if row.get("日期") not in daily_dates
+    }
+    for row in daily_rows:
+        merged[(row["日期"], row["策略"])] = row
+    return list(merged.values())
+
+
+def _select_summary_rules(
+    existing_rows: Sequence[dict[str, str]],
+    existing_rules: Sequence[str],
+    daily_rules: Sequence[str],
+    daily_dates: set[str],
+) -> list[str]:
+    existing_latest = max((row["日期"] for row in existing_rows), default="")
+    daily_latest = max(daily_dates, default="")
+    if daily_rules and daily_latest >= existing_latest:
+        return list(daily_rules)
+    if existing_rules:
+        return list(existing_rules)
+    return list(daily_rules)
+
+
+def _collect_daily_strategy_rows(report_dir: Path) -> tuple[list[dict[str, str]], list[str], set[str]]:
     rows: list[dict[str, str]] = []
     latest_rules: list[str] = []
     latest_date = ""
+    daily_dates: set[str] = set()
     for path in sorted(report_dir.glob("gap_backtest_*.md")):
         matched = DAILY_REPORT_RE.match(path.name)
         if matched is None:
@@ -263,10 +308,11 @@ def _collect_daily_strategy_rows(report_dir: Path) -> tuple[list[dict[str, str]]
             logger.warning("Gap backtest daily report missing strategy table: path=%s", path)
             continue
         rows.extend(parsed_rows)
+        daily_dates.add(report_date)
         if report_date >= latest_date:
             latest_date = report_date
             latest_rules = _parse_rule_summary(text)
-    return rows, latest_rules
+    return rows, latest_rules, daily_dates
 
 
 def _parse_rule_summary(markdown: str) -> list[str]:
@@ -284,7 +330,7 @@ def _parse_rule_summary(markdown: str) -> list[str]:
     return rules
 
 
-def _parse_strategy_result_rows(markdown: str, report_date: str) -> list[dict[str, str]]:
+def _parse_strategy_result_rows(markdown: str, report_date: str = "") -> list[dict[str, str]]:
     lines = markdown.splitlines()
     header: list[str] | None = None
     rows: list[dict[str, str]] = []
@@ -308,10 +354,11 @@ def _parse_strategy_result_rows(markdown: str, report_date: str) -> list[dict[st
             continue
         mapped = dict(zip(header, cells))
         strategy = mapped.get("策略", "").strip()
-        if not strategy:
+        row_date = mapped.get("日期", "").strip() or report_date
+        if not strategy or strategy == "-" or not row_date or row_date == "-":
             continue
         row = {column: "-" for column in _SUMMARY_COLUMNS}
-        row["日期"] = report_date
+        row["日期"] = row_date
         for column in _SUMMARY_COLUMNS:
             if column == "日期":
                 continue
