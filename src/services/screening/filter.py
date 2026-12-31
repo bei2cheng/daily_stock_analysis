@@ -42,6 +42,7 @@ _DAILY_FILTER_DEFAULTS = {
     "require_gap_refill_breakout": False,
     "require_gap_consolidation_breakout": False,
     "exclude_gap_high_exit": False,
+    "require_ma_climb_pullback": False,
 }
 
 
@@ -125,6 +126,7 @@ def apply_hard_filters(df: pd.DataFrame, filters: HardFilterConfig) -> pd.DataFr
         result, mask, "gap_consolidation_breakout", filters.require_gap_consolidation_breakout
     )
     mask = _filter_bool_false(result, mask, "gap_high_exit", filters.exclude_gap_high_exit)
+    mask = _filter_bool_true(result, mask, "ma_climb_pullback", filters.require_ma_climb_pullback)
 
     return result.loc[mask].copy()
 
@@ -169,6 +171,7 @@ def check_hard_filters(snapshot: dict[str, object], filters: HardFilterConfig) -
         "turnover_rate": ["turnover_rate", "换手率"],
         "change_pct": ["change_pct", "涨跌幅"],
         "exclude_gap_high_exit": ["gap_high_exit"],
+        "require_ma_climb_pullback": ["ma_climb_pullback"],
     }
     for item in fields(filters):
         name = item.name
@@ -319,6 +322,11 @@ def hard_filter_rejection_summary(
         )
     if filters.exclude_gap_high_exit:
         record("exclude_gap_high_exit", _filter_bool_false(df, mask, "gap_high_exit", True))
+    if filters.require_ma_climb_pullback:
+        record(
+            "require_ma_climb_pullback",
+            _filter_bool_true(df, mask, "ma_climb_pullback", True),
+        )
 
     return diagnostics
 
@@ -449,6 +457,12 @@ def hard_filter_waterfall(
             _filter_bool_false(df, mask, "gap_high_exit", True),
             ["gap_high_exit"],
         )
+    if filters.require_ma_climb_pullback:
+        record(
+            "require_ma_climb_pullback",
+            _filter_bool_true(df, mask, "ma_climb_pullback", True),
+            ["ma_climb_pullback"],
+        )
 
     return steps
 
@@ -485,6 +499,7 @@ def requires_daily_features(filters: HardFilterConfig) -> bool:
         filters.require_gap_refill_breakout,
         filters.require_gap_consolidation_breakout,
         filters.exclude_gap_high_exit,
+        filters.require_ma_climb_pullback,
     ])
 
 

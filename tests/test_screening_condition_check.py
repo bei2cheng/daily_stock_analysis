@@ -37,6 +37,7 @@ ALL_FIELDS = {
     "gap_open_aggressive": True, "gap_shrink_pullback": True,
     "gap_refill_breakout": True, "gap_consolidation_breakout": True,
     "gap_high_exit": False,
+    "ma_climb_pullback": True,
 }
 
 
@@ -68,15 +69,18 @@ def test_all_conditions_reuse_pipeline_predicates_without_short_circuit():
     assert all(item["status"] == "pass" for item in checks)
     assert [item["filter"] for item in checks] == list(thresholds)
     assert not apply_hard_filters(pd.DataFrame([ALL_FIELDS]), filters).empty
-    rejected = {**ALL_FIELDS, "name": "ST Example", "atr_20_pct": 20, "gap_high_exit": True}
+    rejected = {**ALL_FIELDS, "name": "ST Example", "atr_20_pct": 20, "gap_high_exit": True, "ma_climb_pullback": False}
     checks = check_hard_filters(rejected, filters)
     assert checks[0]["status"] == "fail"
     atr_check = next(item for item in checks if item["filter"] == "atr_20_pct_max")
     assert atr_check["status"] == "fail"
     assert atr_check["current_value"] == 20
-    assert checks[-1]["filter"] == "exclude_gap_high_exit"
+    gap_exit_check = next(item for item in checks if item["filter"] == "exclude_gap_high_exit")
+    assert gap_exit_check["status"] == "fail"
+    assert gap_exit_check["current_value"] is True
+    assert checks[-1]["filter"] == "require_ma_climb_pullback"
     assert checks[-1]["status"] == "fail"
-    assert checks[-1]["current_value"] is True
+    assert checks[-1]["current_value"] is False
     assert len(checks) == len(thresholds)
     assert apply_hard_filters(pd.DataFrame([rejected]), filters).empty
     for item in checks:

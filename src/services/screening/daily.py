@@ -40,6 +40,7 @@ from data_provider.tushare_fetcher import (
     is_tushare_permission_error,
 )
 from src.core.gap_open_strategy import evaluate_gap_features
+from src.core.ma_climb_strategy import evaluate_ma_climb_features
 from src.utils.rsi import wilder_rsi
 from src.core.trading_calendar import MarketPhase, build_market_phase_context, get_market_for_stock, is_market_open
 
@@ -73,6 +74,10 @@ _DAILY_FEATURE_DEFAULTS = {
     "gap_setup": "",
     "gap_high": pd.NA,
     "gap_low": pd.NA,
+    "ma_climb_pullback": False,
+    "ma_climb_setup": "",
+    "ma_climb_cross_date": "",
+    "ma10": pd.NA,
     "daily_quality_score": pd.NA,
     "daily_quality_flags": "",
     "daily_source": "",
@@ -1142,6 +1147,7 @@ def compute_daily_features(hist: pd.DataFrame) -> dict[str, object]:
     shape = _compute_shape_features(df, last_close=last_close, last_ma20=last_ma20)
     quality = _compute_daily_quality(hist, df)
     gap_features = evaluate_gap_features(df)
+    ma_climb_features = evaluate_ma_climb_features(df)
 
     lookback_idx = max(0, len(close) - 61)
     base_close = float(close.iloc[lookback_idx])
@@ -1176,6 +1182,7 @@ def compute_daily_features(hist: pd.DataFrame) -> dict[str, object]:
         **shape,
         **quality,
         **gap_features,
+        **ma_climb_features,
     }
 
 

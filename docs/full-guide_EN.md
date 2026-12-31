@@ -738,6 +738,8 @@ python main.py --market-review        # Market review only
 python main.py --etf-rotation         # ETF rotation signal + rule backtest (no LLM; see docs/etf-rotation.md, Chinese-only)
 python main.py --gap-backtest         # Bottom gap-up rule backtest (no LLM; see docs/gap-open-strategies.md, Chinese-only)
 python main.py --gap-backtest --gap-date 2026-12-30  # Gap backtest as-of date; defaults to today
+python main.py --ma-climb-backtest    # MA climb pullback rule backtest (no LLM; see docs/ma-climb-strategies.md, Chinese-only)
+python main.py --ma-climb-backtest --ma-climb-date 2026-12-30  # MA climb backtest as-of date; defaults to today
 python main.py --no-market-review     # Stock analysis only
 python main.py --stocks 600519,300750 # Specify stocks
 python main.py --portfolio futu       # Use real Futu LONG stock holdings (overrides --stocks/STOCK_LIST)

@@ -37,6 +37,7 @@ ORIGINAL_SCREENING_FILES = frozenset({
     "strategies/gap_shrink_pullback.yaml",
     "strategies/gap_refill_breakout.yaml",
     "strategies/gap_consolidation_breakout.yaml",
+    "strategies/ma_climb_pullback.yaml",
 })
 
 
@@ -128,6 +129,7 @@ def test_bundled_strategies_are_loaded_from_the_internal_package() -> None:
         "gap_refill_breakout",
         "gap_shrink_pullback",
         "low_volatility_quality",
+        "ma_climb_pullback",
         "momentum_quality",
         "oversold_reversal",
         "quality_value",
