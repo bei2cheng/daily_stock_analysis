@@ -410,6 +410,7 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
   python main.py --market-review    # 仅运行大盘复盘
   python main.py --etf-rotation     # ETF 轮动：最新信号 + 规则回测报告
   python main.py --gap-backtest     # 底部跳空规则回测（不调用 LLM）
+  python main.py --gap-backtest --gap-date 2026-12-30  # 指定回测截止日期
         '''
     )
 
@@ -594,6 +595,13 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
         type=str,
         default='all',
         help='跳空回测策略：all 或 gap_open_aggressive / gap_shrink_pullback / gap_refill_breakout / gap_consolidation_breakout'
+    )
+
+    parser.add_argument(
+        '--gap-date',
+        type=str,
+        default=None,
+        help='跳空回测截止日期，默认当前日期；支持 YYYY-MM-DD 或 YYYYMMDD。当日未收盘时样本截止到最近已收盘交易日'
     )
 
     return parser.parse_args(argv)
@@ -2652,11 +2660,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             codes = None
             if getattr(args, 'stocks', None):
                 codes = [item.strip() for item in str(args.stocks).split(',') if item.strip()]
-            report = run_gap_backtest(
-                strategies=strategies,
-                codes=codes,
-                send_notification=not getattr(args, 'no_notify', False),
-            )
+            try:
+                report = run_gap_backtest(
+                    strategies=strategies,
+                    codes=codes,
+                    send_notification=not getattr(args, 'no_notify', False),
+                    as_of_date=getattr(args, 'gap_date', None),
+                )
+            except ValueError as exc:
+                logger.error("Gap backtest argument error: %s", exc)
+                return 2
             logger.info(
                 "Gap backtest completed: universe=%s failed=%s report=%s",
                 len(report.universe),

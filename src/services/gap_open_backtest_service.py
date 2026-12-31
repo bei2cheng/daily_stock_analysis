@@ -21,7 +21,11 @@ from src.core.gap_open_strategy import (
     entry_open_within_chase_limit,
     should_skip_climax_gap_open,
 )
-from src.core.trading_calendar import build_market_phase_context
+from src.core.trading_calendar import (
+    build_market_phase_context,
+    get_effective_trading_date,
+    get_market_now,
+)
 from src.data.stock_index_loader import get_index_stock_name
 from src.data.stock_mapping import lookup_static_stock_name
 from src.services.screening.config import Config as ScreeningConfig
@@ -71,17 +75,20 @@ def run_gap_backtest(
     snapshot_fetcher: Callable[..., object] | None = None,
     send_notification: bool = True,
     session_date: str | None = None,
+    as_of_date: str | date | None = None,
     notifier: object | None = None,
 ) -> GapBacktestReport:
     params = GapOpenParams()
     selected = _normalize_strategies(strategies)
     universe = _resolve_universe(codes, universe_size, snapshot_fetcher)
-    completed_session = latest_cn_session_date()
+    as_of = parse_gap_as_of_date(as_of_date)
+    completed_session = resolve_gap_session_date(as_of)
     fetch_history = history_fetcher or _build_default_history_fetcher()
     logger.info(
-        "Gap backtest universe ready: size=%s strategies=%s session=%s",
+        "Gap backtest universe ready: size=%s strategies=%s as_of=%s session=%s",
         len(universe),
         ",".join(selected),
+        as_of.isoformat(),
         completed_session,
     )
 
@@ -117,9 +124,10 @@ def run_gap_backtest(
         params,
         per_symbol=per_symbol,
         names=names,
+        as_of=as_of,
+        session_date=completed_session,
     )
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
-    as_of = date.today()
     report_path = REPORT_DIR / f"gap_backtest_{as_of:%Y%m%d}.md"
     report_path.write_text(markdown, encoding="utf-8")
     summary_path = write_gap_backtest_summary(REPORT_DIR)
@@ -151,6 +159,8 @@ def render_gap_backtest_report(
     params: GapOpenParams,
     per_symbol: dict[str, Sequence[GapBacktestResult]] | None = None,
     names: Mapping[str, str] | None = None,
+    as_of: date | None = None,
+    session_date: str | None = None,
 ) -> str:
     lines = [
         "# 底部跳空高开规则回测",
@@ -160,24 +170,32 @@ def render_gap_backtest_report(
         "",
         "## 规则摘要",
         "",
-        f"- 相对底部回看：{params.bottom_lookback} 日",
-        f"- 放量倍数：当日量 / 前一日量 >= {params.volume_expand_ratio}",
-        f"- 缺口观察：{params.observe_days} 日",
-        f"- 地量：近 {params.dry_volume_lookback} 日成交量 {params.dry_volume_percentile:.0f}% 分位",
-        f"- 趋势向上最长持有：{params.hold_days} 日",
-        f"- 趋势不明：持有满 {params.unclear_hold_days} 日后，若当日仍不明则卖出；此前转为向上可继续持有",
-        f"- 趋势向下：收盘相对买入价涨超 {params.down_take_profit_pct:.0f}% 或持有满 {params.down_hold_days} 日卖出",
-        f"- 趋势标准：收盘价与 M{params.trend_ma_period} 及该均线 {params.trend_slope_days} 日方向",
-        f"- 买入过滤：底部跳空当日要求信号日收盘高于缺口上沿至少 {params.min_close_above_gap_pct:.1f}%；次日开盘高于缺口上沿不足 {params.min_entry_open_above_gap_pct:.1f}% 则放弃买入；次日开盘相对信号日收盘涨超 {params.max_entry_open_chase_pct:.1f}% 则放弃买入；信号日放量超过 {params.max_signal_volume_expand_ratio:.1f} 倍且次日高开则放弃买入",
-        f"- 止损：最低价跌破缺口上沿，不受趋势和持有天数限制",
-        f"- 成本：双边合计 {params.cost_bps:.1f} bp",
-        f"- 样本股票数：{len(universe)}",
-        "",
-        "## 分策略结果",
-        "",
-        "| 策略 | 交易次数 | 胜率 | 平均收益 | 中位收益 | 盈亏比 | 涨停买不进 | 交易股票数 | 候选股票数 | 交易占比 |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
+    if as_of is not None:
+        lines.append(f"- 指定日期：{as_of.isoformat()}")
+    if session_date:
+        lines.append(f"- 样本截止交易日：{session_date}")
+    lines.extend(
+        [
+            f"- 相对底部回看：{params.bottom_lookback} 日",
+            f"- 放量倍数：当日量 / 前一日量 >= {params.volume_expand_ratio}",
+            f"- 缺口观察：{params.observe_days} 日",
+            f"- 地量：近 {params.dry_volume_lookback} 日成交量 {params.dry_volume_percentile:.0f}% 分位",
+            f"- 趋势向上最长持有：{params.hold_days} 日",
+            f"- 趋势不明：持有满 {params.unclear_hold_days} 日后，若当日仍不明则卖出；此前转为向上可继续持有",
+            f"- 趋势向下：收盘相对买入价涨超 {params.down_take_profit_pct:.0f}% 或持有满 {params.down_hold_days} 日卖出",
+            f"- 趋势标准：收盘价与 M{params.trend_ma_period} 及该均线 {params.trend_slope_days} 日方向",
+            f"- 买入过滤：底部跳空当日要求信号日收盘高于缺口上沿至少 {params.min_close_above_gap_pct:.1f}%；次日开盘高于缺口上沿不足 {params.min_entry_open_above_gap_pct:.1f}% 则放弃买入；次日开盘相对信号日收盘涨超 {params.max_entry_open_chase_pct:.1f}% 则放弃买入；信号日放量超过 {params.max_signal_volume_expand_ratio:.1f} 倍且次日高开则放弃买入",
+            f"- 止损：最低价跌破缺口上沿，不受趋势和持有天数限制",
+            f"- 成本：双边合计 {params.cost_bps:.1f} bp",
+            f"- 样本股票数：{len(universe)}",
+            "",
+            "## 分策略结果",
+            "",
+            "| 策略 | 交易次数 | 胜率 | 平均收益 | 中位收益 | 盈亏比 | 涨停买不进 | 交易股票数 | 候选股票数 | 交易占比 |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
     failed = set(failed_codes)
     loaded_universe = [code for code in universe if code not in failed]
     grouped = per_symbol or _group_results_by_symbol(results)
@@ -373,6 +391,41 @@ def latest_cn_session_date() -> str:
     """Return the latest completed A-share session date."""
     context = build_market_phase_context(market="cn")
     return context.effective_daily_bar_date.isoformat()
+
+
+def current_cn_date() -> date:
+    """Return today's date in the A-share market timezone."""
+    return get_market_now("cn").date()
+
+
+def parse_gap_as_of_date(value: str | date | None) -> date:
+    """Parse a gap backtest as-of date. Empty values default to the current CN date."""
+    if value is None:
+        return current_cn_date()
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    if not text:
+        return current_cn_date()
+    for fmt in ("%Y-%m-%d", "%Y%m%d"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    raise ValueError(f"Invalid gap backtest date: {value}. Use YYYY-MM-DD or YYYYMMDD.")
+
+
+def resolve_gap_session_date(as_of: date) -> str:
+    """Return the latest completed A-share session on or before ``as_of``."""
+    today = current_cn_date()
+    if as_of > today:
+        raise ValueError(f"Gap backtest date {as_of.isoformat()} is after today {today.isoformat()}")
+    if as_of == today:
+        return latest_cn_session_date()
+    close_time = datetime(as_of.year, as_of.month, as_of.day, 16, 0)
+    return get_effective_trading_date("cn", current_time=close_time).isoformat()
 
 
 def _build_default_history_fetcher() -> Callable[..., object]:

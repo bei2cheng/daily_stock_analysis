@@ -10,8 +10,10 @@ from src.core.gap_open_strategy import bars_from_history
 from src.core.gap_open_strategy import STRATEGY_AGGRESSIVE, GapOpenParams
 from src.services.gap_open_backtest_service import (
     collect_gap_trade_alerts,
+    parse_gap_as_of_date,
     render_gap_backtest_report,
     render_gap_trade_alert_message,
+    resolve_gap_session_date,
     run_gap_backtest,
     write_gap_backtest_summary,
 )
@@ -597,6 +599,91 @@ def test_gap_backtest_default_fetcher_uses_daily_history_cache(tmp_path, monkeyp
     assert captured["code"] == "600000"
     assert captured["cache_dir"] == tmp_path / "daily_history"
     assert captured["cache_ttl_seconds"] == 24 * 3600
+
+
+def test_parse_gap_as_of_date_defaults_to_current_cn_date(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "src.services.gap_open_backtest_service.current_cn_date",
+        lambda: date(2026, 12, 31),
+    )
+    assert parse_gap_as_of_date(None) == date(2026, 12, 31)
+    assert parse_gap_as_of_date("") == date(2026, 12, 31)
+    assert parse_gap_as_of_date("2026-12-30") == date(2026, 12, 30)
+    assert parse_gap_as_of_date("20261230") == date(2026, 12, 30)
+
+
+def test_parse_gap_as_of_date_rejects_invalid_value() -> None:
+    try:
+        parse_gap_as_of_date("2026/12/30")
+    except ValueError as exc:
+        assert "Invalid gap backtest date" in str(exc)
+    else:
+        raise AssertionError("expected invalid gap date to fail")
+
+
+def test_resolve_gap_session_date_uses_completed_session_for_today(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "src.services.gap_open_backtest_service.current_cn_date",
+        lambda: date(2026, 12, 31),
+    )
+    monkeypatch.setattr(
+        "src.services.gap_open_backtest_service.latest_cn_session_date",
+        lambda: "2026-12-30",
+    )
+    assert resolve_gap_session_date(date(2026, 12, 31)) == "2026-12-30"
+
+
+def test_resolve_gap_session_date_uses_historical_trading_day(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "src.services.gap_open_backtest_service.current_cn_date",
+        lambda: date(2026, 12, 31),
+    )
+    assert resolve_gap_session_date(date(2026, 12, 30)) == "2026-12-30"
+    assert resolve_gap_session_date(date(2026, 12, 27)) == "2026-12-25"
+
+
+def test_resolve_gap_session_date_rejects_future_date(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "src.services.gap_open_backtest_service.current_cn_date",
+        lambda: date(2026, 12, 31),
+    )
+    try:
+        resolve_gap_session_date(date(2027, 1, 4))
+    except ValueError as exc:
+        assert "after today" in str(exc)
+    else:
+        raise AssertionError("expected future gap date to fail")
+
+
+def test_gap_backtest_as_of_date_truncates_later_bars(tmp_path, monkeypatch) -> None:
+    rows, signal_day = _dated_aggressive_rows(include_next_bar=True)
+    later = dict(rows[-1])
+    later["date"] = "2099-01-02"
+    later["close"] = 1.0
+    history = pd.DataFrame(rows + [later])
+    as_of = rows[-1]["date"]
+
+    monkeypatch.setattr("src.services.gap_open_backtest_service.REPORT_DIR", tmp_path)
+    monkeypatch.setattr(
+        "src.services.gap_open_backtest_service.current_cn_date",
+        lambda: date(2099, 1, 3),
+    )
+    report = run_gap_backtest(
+        strategies=[STRATEGY_AGGRESSIVE],
+        codes=["600000"],
+        history_fetcher=lambda code, lookback_days=500, source="auto": history,
+        send_notification=False,
+        as_of_date=as_of,
+        session_date=signal_day,
+    )
+    trade = report.results[0].trades[0]
+    assert report.as_of.isoformat() == as_of
+    assert report.report_path.name == f"gap_backtest_{as_of.replace('-', '')}.md"
+    assert trade.exit_date == as_of
+    assert "2099-01-02" not in report.markdown
+    assert f"- 指定日期：{as_of}" in report.markdown
+    assert f"- 样本截止交易日：{as_of}" in report.markdown
+    assert trade.exit_price != 1.0
 
 
 def test_screening_tushare_client_uses_timeout_env(monkeypatch) -> None:
