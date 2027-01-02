@@ -44,6 +44,7 @@ _DAILY_FILTER_DEFAULTS = {
     "exclude_gap_high_exit": False,
     "require_ma_climb_pullback": False,
     "require_n_shape_washout": False,
+    "require_bottom_fractal_confirm": False,
 }
 
 
@@ -129,6 +130,9 @@ def apply_hard_filters(df: pd.DataFrame, filters: HardFilterConfig) -> pd.DataFr
     mask = _filter_bool_false(result, mask, "gap_high_exit", filters.exclude_gap_high_exit)
     mask = _filter_bool_true(result, mask, "ma_climb_pullback", filters.require_ma_climb_pullback)
     mask = _filter_bool_true(result, mask, "n_shape_washout", filters.require_n_shape_washout)
+    mask = _filter_bool_true(
+        result, mask, "bottom_fractal_confirm", filters.require_bottom_fractal_confirm
+    )
 
     return result.loc[mask].copy()
 
@@ -175,6 +179,7 @@ def check_hard_filters(snapshot: dict[str, object], filters: HardFilterConfig) -
         "exclude_gap_high_exit": ["gap_high_exit"],
         "require_ma_climb_pullback": ["ma_climb_pullback"],
         "require_n_shape_washout": ["n_shape_washout"],
+        "require_bottom_fractal_confirm": ["bottom_fractal_confirm"],
     }
     for item in fields(filters):
         name = item.name
@@ -335,6 +340,11 @@ def hard_filter_rejection_summary(
             "require_n_shape_washout",
             _filter_bool_true(df, mask, "n_shape_washout", True),
         )
+    if filters.require_bottom_fractal_confirm:
+        record(
+            "require_bottom_fractal_confirm",
+            _filter_bool_true(df, mask, "bottom_fractal_confirm", True),
+        )
 
     return diagnostics
 
@@ -477,6 +487,12 @@ def hard_filter_waterfall(
             _filter_bool_true(df, mask, "n_shape_washout", True),
             ["n_shape_washout"],
         )
+    if filters.require_bottom_fractal_confirm:
+        record(
+            "require_bottom_fractal_confirm",
+            _filter_bool_true(df, mask, "bottom_fractal_confirm", True),
+            ["bottom_fractal_confirm"],
+        )
 
     return steps
 
@@ -515,6 +531,7 @@ def requires_daily_features(filters: HardFilterConfig) -> bool:
         filters.exclude_gap_high_exit,
         filters.require_ma_climb_pullback,
         filters.require_n_shape_washout,
+        filters.require_bottom_fractal_confirm,
     ])
 
 

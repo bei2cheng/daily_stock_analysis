@@ -1,0 +1,39 @@
+# Gap bottom-fractal confirmation: scan the wrap day after a three-bar fractal.
+name: bottom_fractal_confirm
+display_name: 跳空底分型确认
+description: 主板出现跳空底分型后，确认日阳线反包分型高点且涨幅落在 3% 至 5%
+version: "1.0"
+category: trend
+tags: [bottom_fractal, gap, confirmation]
+analysis_skills: [bottom_volume, volume_breakout]
+style:
+  risk_profile: aggressive
+  holding_period: short_term
+  execution_style: breakout
+  market_regime: [risk_on, reversal, high_volume]
+  capital_profile: high_liquidity
+  ui_badge: 底分型
+
+screening:
+  enabled: true
+  market_scope: [cn]
+  daily_enrich_max_candidates: 300
+  hard_filters:
+    exclude_st: true
+    amount_min: 80000000
+    change_pct_min: 3.0
+    change_pct_max: 5.0
+    require_bottom_fractal_confirm: true
+  tech_weight: 0.6
+  factor_weights:
+    momentum: 0.34
+    activity: 0.26
+    liquidity: 0.20
+    stability: 0.10
+    reversal: 0.10
+  ranking_hints: |
+    优先关注：
+    1. 前三日形成跳空底分型：第 2 根向下跳空缩量，第 3 根向上跳空收阳
+    2. 最新交易日是确认日，阳线收盘反包第 1 根最高价，涨幅在 3% 至 5%
+    3. 仅主板，流动性足够，避免一字涨停无法成交
+  max_output: 5

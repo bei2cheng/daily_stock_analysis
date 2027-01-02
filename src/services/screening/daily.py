@@ -39,6 +39,7 @@ from data_provider.tushare_fetcher import (
     _build_tushare_token_scope,
     is_tushare_permission_error,
 )
+from src.core.bottom_fractal_strategy import evaluate_bottom_fractal_features
 from src.core.gap_open_strategy import evaluate_gap_features
 from src.core.ma_climb_strategy import evaluate_ma_climb_features
 from src.core.n_shape_strategy import evaluate_n_shape_features
@@ -83,6 +84,12 @@ _DAILY_FEATURE_DEFAULTS = {
     "n_shape_setup": "",
     "n_shape_reference_date": "",
     "n_shape_divergence_date": "",
+    "bottom_fractal_confirm": False,
+    "bottom_fractal_setup": "",
+    "bottom_fractal_bar1_date": "",
+    "bottom_fractal_bar3_date": "",
+    "bottom_fractal_high": pd.NA,
+    "bottom_fractal_low": pd.NA,
     "daily_quality_score": pd.NA,
     "daily_quality_flags": "",
     "daily_source": "",
@@ -1154,6 +1161,7 @@ def compute_daily_features(hist: pd.DataFrame, code: str | None = None) -> dict[
     gap_features = evaluate_gap_features(df)
     ma_climb_features = evaluate_ma_climb_features(df)
     n_shape_features = evaluate_n_shape_features(df, code=code)
+    bottom_fractal_features = evaluate_bottom_fractal_features(df, code=code)
 
     lookback_idx = max(0, len(close) - 61)
     base_close = float(close.iloc[lookback_idx])
@@ -1190,6 +1198,7 @@ def compute_daily_features(hist: pd.DataFrame, code: str | None = None) -> dict[
         **gap_features,
         **ma_climb_features,
         **n_shape_features,
+        **bottom_fractal_features,
     }
 
 

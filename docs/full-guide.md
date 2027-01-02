@@ -799,6 +799,8 @@ python main.py --ma-climb-backtest    # 均线爬山回踩规则回测（不调�
 python main.py --ma-climb-backtest --ma-climb-date 2026-12-30  # 指定均线爬山回测截止日期，默认当前日期
 python main.py --n-shape-backtest     # N字破位洗盘规则回测（不调用 LLM，见 docs/n-shape-strategies.md）
 python main.py --n-shape-backtest --n-shape-date 2026-12-30  # 指定N字回测截止日期，默认当前日期
+python main.py --bottom-fractal-backtest  # 跳空底分型确认规则回测（不调用 LLM，见 docs/bottom-fractal-strategies.md）
+python main.py --bottom-fractal-backtest --bottom-fractal-date 2026-12-30  # 指定底分型回测截止日期，默认当前日期
 python main.py --stocks 600519,300750 # 指定股票
 python main.py --portfolio futu       # 使用 Futu 真实 LONG 正股持仓（覆盖 --stocks/STOCK_LIST）
 python main.py --portfolio ibkr       # 使用 IBKR Flex Query 中的真实 LONG 正股持仓（覆盖 --stocks/STOCK_LIST）
