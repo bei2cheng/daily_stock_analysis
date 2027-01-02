@@ -40,6 +40,7 @@ ORIGINAL_SCREENING_FILES = frozenset({
     "strategies/ma_climb_pullback.yaml",
     "strategies/n_shape_washout.yaml",
     "strategies/bottom_fractal_confirm.yaml",
+    "strategies/harami_confirm.yaml",
 })
 
 
@@ -134,6 +135,7 @@ def test_bundled_strategies_are_loaded_from_the_internal_package() -> None:
         "ma_climb_pullback",
         "momentum_quality",
         "bottom_fractal_confirm",
+        "harami_confirm",
         "n_shape_washout",
         "oversold_reversal",
         "quality_value",

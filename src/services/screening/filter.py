@@ -45,6 +45,7 @@ _DAILY_FILTER_DEFAULTS = {
     "require_ma_climb_pullback": False,
     "require_n_shape_washout": False,
     "require_bottom_fractal_confirm": False,
+    "require_harami_confirm": False,
 }
 
 
@@ -133,6 +134,7 @@ def apply_hard_filters(df: pd.DataFrame, filters: HardFilterConfig) -> pd.DataFr
     mask = _filter_bool_true(
         result, mask, "bottom_fractal_confirm", filters.require_bottom_fractal_confirm
     )
+    mask = _filter_bool_true(result, mask, "harami_confirm", filters.require_harami_confirm)
 
     return result.loc[mask].copy()
 
@@ -180,6 +182,7 @@ def check_hard_filters(snapshot: dict[str, object], filters: HardFilterConfig) -
         "require_ma_climb_pullback": ["ma_climb_pullback"],
         "require_n_shape_washout": ["n_shape_washout"],
         "require_bottom_fractal_confirm": ["bottom_fractal_confirm"],
+        "require_harami_confirm": ["harami_confirm"],
     }
     for item in fields(filters):
         name = item.name
@@ -345,6 +348,11 @@ def hard_filter_rejection_summary(
             "require_bottom_fractal_confirm",
             _filter_bool_true(df, mask, "bottom_fractal_confirm", True),
         )
+    if filters.require_harami_confirm:
+        record(
+            "require_harami_confirm",
+            _filter_bool_true(df, mask, "harami_confirm", True),
+        )
 
     return diagnostics
 
@@ -493,6 +501,12 @@ def hard_filter_waterfall(
             _filter_bool_true(df, mask, "bottom_fractal_confirm", True),
             ["bottom_fractal_confirm"],
         )
+    if filters.require_harami_confirm:
+        record(
+            "require_harami_confirm",
+            _filter_bool_true(df, mask, "harami_confirm", True),
+            ["harami_confirm"],
+        )
 
     return steps
 
@@ -532,6 +546,7 @@ def requires_daily_features(filters: HardFilterConfig) -> bool:
         filters.require_ma_climb_pullback,
         filters.require_n_shape_washout,
         filters.require_bottom_fractal_confirm,
+        filters.require_harami_confirm,
     ])
 
 

@@ -1,0 +1,38 @@
+# Harami confirmation: scan the day-3 or delayed day-4 confirmation after a harami.
+name: harami_confirm
+display_name: 孕线确认
+description: 出现孕线后，确认日高开且收盘站上子线收盘价；弱缩量确认则再等一日放量跳空
+version: "1.0"
+category: trend
+tags: [harami, confirmation, volume]
+analysis_skills: [bottom_volume, volume_breakout]
+style:
+  risk_profile: aggressive
+  holding_period: short_term
+  execution_style: breakout
+  market_regime: [risk_on, reversal, high_volume]
+  capital_profile: high_liquidity
+  ui_badge: 孕线
+
+screening:
+  enabled: true
+  market_scope: [cn]
+  daily_enrich_max_candidates: 300
+  hard_filters:
+    exclude_st: true
+    amount_min: 80000000
+    require_harami_confirm: true
+  tech_weight: 0.6
+  factor_weights:
+    momentum: 0.32
+    activity: 0.26
+    liquidity: 0.20
+    stability: 0.10
+    reversal: 0.12
+  ranking_hints: |
+    优先关注：
+    1. 前两日形成孕线：子线实体完全落在母线实体内，影线可以刺出
+    2. 最新交易日是确认日：高开且收盘高于子线收盘；缩量假阴真阳也可
+    3. 若确认日高开但明显缩量，则再等一日跳空高开放量阳线
+    4. 流动性足够，避免一字涨停无法成交
+  max_output: 5

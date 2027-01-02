@@ -40,6 +40,7 @@ from data_provider.tushare_fetcher import (
     is_tushare_permission_error,
 )
 from src.core.bottom_fractal_strategy import evaluate_bottom_fractal_features
+from src.core.harami_strategy import evaluate_harami_features
 from src.core.gap_open_strategy import evaluate_gap_features
 from src.core.ma_climb_strategy import evaluate_ma_climb_features
 from src.core.n_shape_strategy import evaluate_n_shape_features
@@ -90,6 +91,12 @@ _DAILY_FEATURE_DEFAULTS = {
     "bottom_fractal_bar3_date": "",
     "bottom_fractal_high": pd.NA,
     "bottom_fractal_low": pd.NA,
+    "harami_confirm": False,
+    "harami_setup": "",
+    "harami_mother_date": "",
+    "harami_child_date": "",
+    "harami_pattern_low": pd.NA,
+    "harami_delayed": False,
     "daily_quality_score": pd.NA,
     "daily_quality_flags": "",
     "daily_source": "",
@@ -1162,6 +1169,7 @@ def compute_daily_features(hist: pd.DataFrame, code: str | None = None) -> dict[
     ma_climb_features = evaluate_ma_climb_features(df)
     n_shape_features = evaluate_n_shape_features(df, code=code)
     bottom_fractal_features = evaluate_bottom_fractal_features(df, code=code)
+    harami_features = evaluate_harami_features(df, code=code)
 
     lookback_idx = max(0, len(close) - 61)
     base_close = float(close.iloc[lookback_idx])
@@ -1199,6 +1207,7 @@ def compute_daily_features(hist: pd.DataFrame, code: str | None = None) -> dict[
         **ma_climb_features,
         **n_shape_features,
         **bottom_fractal_features,
+        **harami_features,
     }
 
 

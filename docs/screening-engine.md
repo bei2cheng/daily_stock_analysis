@@ -5,7 +5,7 @@ DSA 将选股能力作为主项目的一部分维护。实现参考 [AlphaSift](
 ## 代码边界
 
 - `src/services/screening/`：快照、日 K、策略加载、过滤、评分、风险、LLM 重排与热点实现。
-- `src/services/screening/strategies/`：随 DSA 版本发布的策略 YAML。底部跳空 4 策略见 [gap-open-strategies.md](gap-open-strategies.md)。均线爬山回踩见 [ma-climb-strategies.md](ma-climb-strategies.md)。N字破位洗盘见 [n-shape-strategies.md](n-shape-strategies.md)。跳空底分型确认见 [bottom-fractal-strategies.md](bottom-fractal-strategies.md)。
+- `src/services/screening/strategies/`：随 DSA 版本发布的策略 YAML。底部跳空 4 策略见 [gap-open-strategies.md](gap-open-strategies.md)。均线爬山回踩见 [ma-climb-strategies.md](ma-climb-strategies.md)。N字破位洗盘见 [n-shape-strategies.md](n-shape-strategies.md)。跳空底分型确认见 [bottom-fractal-strategies.md](bottom-fractal-strategies.md)。孕线确认见 [harami-strategies.md](harami-strategies.md)。
 - `src/services/screening/pipeline.py`：筛选流程的直接入口。
 - `src/services/screening_service.py`：DSA 业务编排，直接调用 pipeline，负责配置、数据源上下文、响应归一化、缓存与错误映射。
 - `src/services/screening_funnel_service.py` 从历史运行提取候选，追加到自选或提交分析任务。

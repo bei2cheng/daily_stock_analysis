@@ -744,6 +744,8 @@ python main.py --n-shape-backtest     # N-shape washout rule backtest (no LLM; s
 python main.py --n-shape-backtest --n-shape-date 2026-12-30  # N-shape backtest as-of date; defaults to today
 python main.py --bottom-fractal-backtest  # Bottom-fractal confirmation rule backtest (no LLM; see docs/bottom-fractal-strategies.md, Chinese-only)
 python main.py --bottom-fractal-backtest --bottom-fractal-date 2026-12-30  # Bottom-fractal backtest as-of date; defaults to today
+python main.py --harami-backtest  # Harami confirmation rule backtest (no LLM; see docs/harami-strategies.md, Chinese-only)
+python main.py --harami-backtest --harami-date 2026-12-30  # Harami backtest as-of date; defaults to today
 python main.py --no-market-review     # Stock analysis only
 python main.py --stocks 600519,300750 # Specify stocks
 python main.py --portfolio futu       # Use real Futu LONG stock holdings (overrides --stocks/STOCK_LIST)

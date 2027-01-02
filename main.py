@@ -417,6 +417,8 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
   python main.py --n-shape-backtest --n-shape-date 2026-12-30  # 指定回测截止日期
   python main.py --bottom-fractal-backtest  # 跳空底分型确认规则回测（不调用 LLM）
   python main.py --bottom-fractal-backtest --bottom-fractal-date 2026-12-30  # 指定回测截止日期
+  python main.py --harami-backtest  # 孕线确认规则回测（不调用 LLM）
+  python main.py --harami-backtest --harami-date 2026-12-30  # 指定回测截止日期
         '''
     )
 
@@ -647,6 +649,19 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
         type=str,
         default=None,
         help='跳空底分型确认回测截止日期，默认当前日期；支持 YYYY-MM-DD 或 YYYYMMDD。当日未收盘时样本截止到最近已收盘交易日'
+    )
+
+    parser.add_argument(
+        '--harami-backtest',
+        action='store_true',
+        help='运行孕线确认规则回测（不调用 LLM，见 docs/harami-strategies.md）'
+    )
+
+    parser.add_argument(
+        '--harami-date',
+        type=str,
+        default=None,
+        help='孕线确认回测截止日期，默认当前日期；支持 YYYY-MM-DD 或 YYYYMMDD。当日未收盘时样本截止到最近已收盘交易日'
     )
 
     return parser.parse_args(argv)
@@ -2294,7 +2309,7 @@ def _skips_stock_entry(args: argparse.Namespace, config: Config) -> bool:
     ``--stocks``/``STOCK_LIST`` tokens nor refresh the stock-index registry
     before the mode dispatch, otherwise an unsupported index token would
     wrongly block a run that never consumes it. Covered modes:
-    ``--backtest``, ``--market-review``, ``--etf-rotation``, ``--gap-backtest``, ``--ma-climb-backtest``, ``--n-shape-backtest``, ``--bottom-fractal-backtest``, ``--serve-only``/``--webui-only``,
+    ``--backtest``, ``--market-review``, ``--etf-rotation``, ``--gap-backtest``, ``--ma-climb-backtest``, ``--n-shape-backtest``, ``--bottom-fractal-backtest``, ``--harami-backtest``, ``--serve-only``/``--webui-only``,
     ``--portfolio`` (any value) and ``--schedule``/``config.schedule_enabled``.
     ``--serve`` (not serve-only) and plain one-shot runs still consume the
     stock list and stay outside the guard. The webui-only flag is read
@@ -2308,6 +2323,7 @@ def _skips_stock_entry(args: argparse.Namespace, config: Config) -> bool:
         or getattr(args, "ma_climb_backtest", False)
         or getattr(args, "n_shape_backtest", False)
         or getattr(args, "bottom_fractal_backtest", False)
+        or getattr(args, "harami_backtest", False)
         or getattr(args, "market_review", False)
         or getattr(args, "serve_only", False)
         or getattr(args, "webui_only", False)
@@ -2424,6 +2440,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ("ma_climb_backtest", "--ma-climb-backtest"),
                 ("n_shape_backtest", "--n-shape-backtest"),
                 ("bottom_fractal_backtest", "--bottom-fractal-backtest"),
+                ("harami_backtest", "--harami-backtest"),
             )
             if getattr(args, attr, False)
         ]
@@ -2798,6 +2815,31 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return 2
             logger.info(
                 "Bottom-fractal backtest completed: universe=%s failed=%s report=%s",
+                len(report.universe),
+                len(report.failed_codes),
+                report.report_path,
+            )
+            return 0
+
+        # 模式0.48: 孕线确认规则回测（不调用 LLM）
+        if getattr(args, 'harami_backtest', False):
+            logger.info("Mode: harami rule backtest")
+            from src.services.harami_backtest_service import run_harami_backtest
+
+            codes = None
+            if getattr(args, 'stocks', None):
+                codes = [item.strip() for item in str(args.stocks).split(',') if item.strip()]
+            try:
+                report = run_harami_backtest(
+                    codes=codes,
+                    send_notification=not getattr(args, 'no_notify', False),
+                    as_of_date=getattr(args, 'harami_date', None),
+                )
+            except ValueError as exc:
+                logger.error("Harami backtest argument error: %s", exc)
+                return 2
+            logger.info(
+                "Harami backtest completed: universe=%s failed=%s report=%s",
                 len(report.universe),
                 len(report.failed_codes),
                 report.report_path,
