@@ -14,6 +14,18 @@ import pandas as pd
 from src.core import trading_calendar
 
 
+def test_xshg_calendar_covers_2027_holidays_and_reopening():
+    # Actual dependency data. A missing year can silently treat holidays as open.
+    # https://www.sse.com.cn/disclosure/dealinstruc/closed/c/c_20261224_10842072.shtml
+    holiday = datetime(2027, 1, 1, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+    assert not trading_calendar.is_market_open("cn", holiday.date())
+    assert trading_calendar.infer_market_phase("cn", holiday) == trading_calendar.MarketPhase.NON_TRADING
+    assert trading_calendar.get_completed_trading_date("cn", current_time=holiday) == date(2026, 12, 31)
+    assert trading_calendar.get_next_trading_date("cn", holiday.date()) == date(2027, 1, 4)
+    assert trading_calendar.get_next_trading_date("cn", date(2027, 2, 4)) == date(2027, 2, 15)
+    assert trading_calendar.get_next_trading_date("cn", date(2027, 9, 30)) == date(2027, 10, 8)
+
+
 def test_trading_dates_preserve_session_labels_with_utc_timezone():
     sessions = pd.to_datetime(["2024-02-08", "2024-02-19"], utc=True)
     calendar = SimpleNamespace(sessions_in_range=lambda start, end: sessions)
@@ -238,6 +250,51 @@ class NextTradingDateTestCase(unittest.TestCase):
         with patch.object(trading_calendar, "_XCALS_AVAILABLE", False):
             self.assertIsNone(trading_calendar.get_next_trading_date("cn", date(2024, 9, 30)))
         self.assertIsNone(trading_calendar.get_next_trading_date("unknown", date(2024, 9, 30)))
+
+
+class CompletedTradingDateTestCase(unittest.TestCase):
+    def test_new_york_close_tracks_dst_and_early_close(self):
+        # UTC boundaries for winter, summer and the Friday after Thanksgiving.
+        for day, previous, hour in [
+            (date(2026, 1, 13), date(2026, 1, 12), 21),
+            (date(2026, 7, 7), date(2026, 7, 6), 20),
+            (date(2026, 11, 27), date(2026, 11, 25), 18),
+        ]:
+            for at, expected in [(time(hour - 1, 59), previous), (time(hour), day)]:
+                with self.subTest(day=day, at=at):
+                    now = datetime.combine(day, at, tzinfo=timezone.utc)
+                    self.assertEqual(trading_calendar.get_completed_trading_date("us", current_time=now), expected)
+
+    def test_historical_cutoff_and_market_date_across_midnight(self):
+        now = datetime(2026, 1, 13, 1, tzinfo=timezone.utc)
+        # Shanghai is before open on Tuesday, New York has already closed on Monday.
+        for market in ("cn", "us"):
+            with self.subTest(market=market):
+                self.assertEqual(
+                    trading_calendar.get_completed_trading_date(market, current_time=now),
+                    date(2026, 1, 12),
+                )
+                self.assertEqual(
+                    trading_calendar.get_completed_trading_date(market, current_time=now, as_of=date(2026, 1, 11)),
+                    date(2026, 1, 9),
+                )
+
+    def test_explicit_historical_day_is_independent_of_live_exchange_clock(self):
+        now = datetime(2026, 1, 12, 17, tzinfo=timezone.utc)
+        self.assertEqual(trading_calendar.get_completed_trading_date("us", current_time=now), date(2026, 1, 9))
+        self.assertEqual(
+            trading_calendar.get_completed_trading_date("us", current_time=now, as_of=date(2026, 1, 12)),
+            date(2026, 1, 12),
+        )
+
+    def test_unverified_calendar_does_not_exempt_an_old_quote(self):
+        now = datetime(2026, 1, 11, 12, tzinfo=timezone.utc)
+        self.assertIsNone(trading_calendar.get_completed_trading_date("unknown", current_time=now))
+        with patch.object(trading_calendar, "_XCALS_AVAILABLE", False):
+            self.assertIsNone(trading_calendar.get_completed_trading_date("us", current_time=now))
+            self.assertEqual(trading_calendar.get_effective_trading_date("us", current_time=now), now.date())
+        with patch.object(trading_calendar.xcals, "get_calendar", side_effect=ValueError("out of bounds")):
+            self.assertIsNone(trading_calendar.get_completed_trading_date("us", current_time=now))
 
 
 class EffectiveTradingDateTestCase(unittest.TestCase):

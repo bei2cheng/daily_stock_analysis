@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sqlite3
@@ -10,21 +11,27 @@ import tempfile
 import threading
 import unittest
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pandas as pd
 from sqlalchemy.exc import OperationalError
 from sqlalchemy import select
 
 from src.config import Config
+from src.core import trading_calendar
 from src.repositories.portfolio_repo import PortfolioBusyError, PortfolioRepository
-from src.services.portfolio_service import _AvgState, PortfolioConflictError, PortfolioOversellError, PortfolioService
-from src.storage import DatabaseManager, PortfolioDailySnapshot, PortfolioPosition, PortfolioPositionLot, PortfolioTrade
+from src.services.portfolio_alerts import PortfolioRiskAlert, evaluate_portfolio_risk_alert
+from src.services.portfolio_service import (
+    _AvgState, PortfolioConflictError, PortfolioOversellError, PortfolioService, make_close_lookup,
+)
+from src.storage import (
+    DatabaseManager, PortfolioDailySnapshot, PortfolioPosition, PortfolioPositionLot, PortfolioTrade, StockDaily,
+)
 
 
 class PortfolioServiceTestCase(unittest.TestCase):
@@ -112,6 +119,56 @@ class PortfolioServiceTestCase(unittest.TestCase):
         if close is not None:
             self._save_close(self.service._normalize_symbol(symbol), close_date or date(2026, 1, 3), close)
         return aid
+
+    def test_fx_history_filters_bad_rows_and_uses_provider_calendar(self) -> None:
+        day = date(2026, 1, 4)
+        friday = pd.Timestamp("2026-01-02 23:00", tz="America/New_York")
+        cases = [
+            (pd.DataFrame({"Close": [7.1, 7.0, 8.0, 7.2]}, index=[
+                friday, date(2026, 1, 1), date(2026, 1, 5), date(2025, 12, 27),
+            ]), {date(2026, 1, 2): 7.1, date(2026, 1, 1): 7.0}),
+            (pd.DataFrame({"Close": [7.0]}, index=[date(2025, 12, 28)]), {date(2025, 12, 28): 7.0}),
+            (pd.DataFrame({"Close": [7.0]}, index=[date(2025, 12, 27)]), {}),
+            (pd.DataFrame({"Close": [7.0]}, index=[date(2026, 1, 5)]), {}),
+            (pd.DataFrame({"Close": [7, 8, 9]}, index=[pd.NaT, "bad", 1]), {}),
+            (pd.DataFrame({"Open": [7]}, index=[day]), {}),
+            (pd.DataFrame([[7, 8]], columns=["Close", "Close"], index=[day]), {}),
+            (pd.DataFrame(), {}),
+        ]
+        for bad in (0, -1, None, float("nan"), float("inf"), -float("inf"), True, "bad", pd.NA):
+            cases.append((pd.DataFrame({"Close": [7.1, bad]}, index=[friday, day]), {date(2026, 1, 2): 7.1}))
+        with patch("src.services.portfolio_service.yf") as provider:
+            for history, expected in cases:
+                with self.subTest(history=history):
+                    provider.Ticker.return_value.history.return_value = history
+                    quotes = self.service._fetch_fx_history_from_yfinance(
+                        from_currency="USD", to_currency="CNY", as_of_date=day,
+                    )
+                    self.assertEqual(quotes, expected)
+
+    def test_cached_fx_prefers_valid_inverse_then_direct_on_equal_dates(self) -> None:
+        friday, sunday = date(2026, 1, 2), date(2026, 1, 4)
+        pair = {"from_currency": "USD", "to_currency": "CNY"}
+        self.service.repo.save_fx_rate(**pair, rate_date=friday, rate=7.0)
+        self.service.repo.save_fx_rate(from_currency="CNY", to_currency="USD", rate_date=sunday, rate=0.125)
+        for stale in (True, False):
+            self.service.repo.save_fx_rate(**pair, rate_date=sunday, rate=7.1, is_stale=stale)
+            self.assertEqual(
+                self.service.convert_amount(**pair, amount=1, as_of_date=sunday),
+                (8.0, False, "inverse_rate") if stale else (7.1, False, "direct_rate"),
+            )
+
+    def test_same_day_fx_order_prefers_manual_then_latest_dated_confirmation(self) -> None:
+        day = date(2026, 1, 2)
+        pair = dict(from_currency="USD", to_currency="CNY")
+        reverse = dict(from_currency="CNY", to_currency="USD")
+        repo = self.service.repo
+        repo.save_fx_rate(**reverse, rate_date=day, rate=0.125, source="yfinance_dated")
+        repo.save_fx_rate(**pair, rate_date=day, rate=7, source="yfinance_dated")
+        self.assertEqual(self.service.convert_amount(**pair, amount=1, as_of_date=day), (7, False, "direct_rate"))
+        repo.save_fx_rate(**reverse, rate_date=day, rate=0.125, source="manual")
+        repo.save_fx_rate(**pair, rate_date=day, rate=6, source="yfinance_dated")
+        self.assertEqual(self.service.convert_amount(**pair, amount=1, as_of_date=day), (8, False, "inverse_rate"))
 
     def test_event_writes_reject_non_finite_numbers_before_persistence(self) -> None:
         account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
@@ -369,6 +426,201 @@ class PortfolioServiceTestCase(unittest.TestCase):
         self.assertEqual(pos["price_source"], "history_close")
         self.assertTrue(pos["price_available"])
 
+    def test_market_holiday_is_position_specific_and_read_only(self) -> None:
+        friday = date(2026, 1, 16)
+        aid = self._create_account_with_position(
+            symbol="600519", market="cn", currency="CNY", close=100, close_date=friday,
+        )
+        self.service.record_trade(
+            account_id=aid, symbol="AAPL", market="us", currency="USD",
+            trade_date=friday, side="buy", quantity=1, price=100,
+        )
+        self._save_close("AAPL", friday, 110)
+        # Monday is a US holiday but a regular session in Shanghai.
+        with patch.object(self.service, "_prefetch_realtime_position_prices") as fetch, patch.object(
+            self.service.repo, "replace_positions_lots_and_snapshot",
+        ) as write:
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 19), read_only=True)
+        fetch.assert_not_called()
+        write.assert_not_called()
+        positions = {p["symbol"]: p for p in snapshot["accounts"][0]["positions"]}
+        self.assertTrue(positions["600519"]["price_stale"])
+        self.assertFalse(positions["AAPL"]["price_stale"])
+
+    def test_weekend_close_lookup_is_shared_only_within_a_snapshot(self) -> None:
+        friday = date(2026, 1, 9)
+        for symbol in ("600519", "000001"):
+            self._create_account_with_position(
+                symbol=symbol, market="cn", currency="CNY", close=110, close_date=friday,
+            )
+        with patch(
+            "src.services.portfolio_service.get_completed_trading_date",
+            wraps=trading_calendar.get_completed_trading_date,
+        ) as lookup:
+            for available in (True, False):
+                with patch.object(trading_calendar, "_XCALS_AVAILABLE", available):
+                    snapshot = self.service.get_portfolio_snapshot(as_of=date(2026, 1, 11), read_only=True)
+                self.assertEqual(len(snapshot["accounts"]), 2)
+                for account in snapshot["accounts"]:
+                    self.assertEqual(account["positions"][0]["price_stale"], not available)
+            self.assertEqual(lookup.call_count, 2)
+
+    def test_us_intraday_quote_after_server_midnight_and_at_close(self) -> None:
+        aid = self._create_account_with_position(
+            symbol="AAPL", market="us", currency="USD", close=200, close_date=date(2026, 1, 9),
+        )
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account", target=str(aid), alert_type="portfolio_price_stale", parameters={},
+        )
+        # Monday 13:00 in New York is already Tuesday 02:00 in Shanghai.
+        written = datetime(2026, 1, 12, 18, tzinfo=timezone.utc)
+        with self.db.get_session() as session:
+            session.add(StockDaily(
+                code="AAPL", date=written.date(), close=205, updated_at=written.astimezone().replace(tzinfo=None),
+            ))
+            session.commit()
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+            "src.services.portfolio_service.datetime",
+        ) as instant, patch.object(self.service, "_fetch_realtime_position_price", return_value=(None, None)):
+            clock.today.return_value = date(2026, 1, 13)
+            for hour, price, stale in [(18, 205, False), (21, 200, True)]:
+                with self.subTest(utc_hour=hour):
+                    instant.now.return_value = written.replace(hour=hour)
+                    snapshot = self.service.get_portfolio_snapshot(account_id=aid, include_realtime=False)
+                    pos = snapshot["accounts"][0]["positions"][0]
+                    alert = evaluate_portfolio_risk_alert(rule, portfolio_service=self.service)
+                    self.assertEqual((pos["last_price"], pos["price_stale"], alert["triggered"]), (price, stale, stale))
+
+    def test_exchange_ahead_of_server_detects_missing_close_and_alerts(self) -> None:
+        aid = self._create_account_with_position(
+            symbol="600519", market="cn", currency="CNY", close=110, close_date=date(2026, 1, 9),
+        )
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account", target=str(aid), alert_type="portfolio_price_stale", parameters={},
+        )
+        # Sunday 23:30 in Los Angeles is Monday 15:30 in Shanghai.
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+            "src.services.portfolio_service.datetime",
+        ) as instant, patch.object(self.service, "_fetch_realtime_position_price", return_value=(None, None)):
+            clock.today.return_value = date(2026, 1, 11)
+            instant.now.return_value = datetime(2026, 1, 12, 7, 30, tzinfo=timezone.utc)
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, read_only=True)
+            alert = evaluate_portfolio_risk_alert(rule, portfolio_service=self.service)
+            position = snapshot["accounts"][0]["positions"][0]
+            self.assertEqual((position["price_stale"], alert["triggered"]), (True, True))
+
+    def test_exchange_ahead_invalid_close_retains_previous_value_and_alerts(self) -> None:
+        day, following = date(2026, 1, 13), date(2026, 1, 14)
+        aid = self._create_account_with_position(
+            symbol="600519", market="cn", currency="CNY", close=100, close_date=day,
+        )
+        self._save_close("600519", following, 60)
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account", target=str(aid), alert_type="portfolio_price_stale", parameters={},
+        )
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+            "src.services.portfolio_service.datetime",
+        ) as instant, patch.object(self.service, "_fetch_realtime_position_price", return_value=(None, None)):
+            clock.today.return_value = day
+            instant.now.return_value = datetime(2026, 1, 14, 7, 30, tzinfo=timezone.utc)
+            stale = (day.isoformat(), 1000, True, True)
+            fresh = (following.isoformat(), 1200, False, False)
+            for price, hour, expected in [(60, 5, stale), (None, 7, stale), (0, 7, stale), (120, 7, fresh)]:
+                with self.subTest(price=price):
+                    with self.db.get_session() as session:
+                        row = session.execute(select(StockDaily).where(StockDaily.date == following)).scalar_one()
+                        row.close = price
+                        # Database timestamps are server-local. 05:15 UTC is 13:15 in Shanghai.
+                        written = datetime(2026, 1, 14, hour, 15, tzinfo=timezone.utc)
+                        row.updated_at = written.astimezone().replace(tzinfo=None)
+                        session.commit()
+                    snapshot = self.service.get_portfolio_snapshot(account_id=aid, include_realtime=False)
+                    pos = snapshot["accounts"][0]["positions"][0]
+                    alert = evaluate_portfolio_risk_alert(rule, portfolio_service=self.service)
+                    self.assertEqual(
+                        (pos["price_date"], pos["market_value_base"], pos["price_stale"], alert["triggered"]),
+                        expected,
+                    )
+
+    def test_same_day_intraday_cache_expires_at_close(self) -> None:
+        day = date(2026, 1, 14)
+        self._create_account_with_position(symbol="600519", market="cn", currency="CNY", close=60, close_date=day)
+        self._save_close("600519", day - timedelta(days=1), 100)
+        written = datetime(2026, 1, 14, 5, tzinfo=timezone.utc)
+        with self.db.get_session() as session:
+            row = session.execute(select(StockDaily).where(StockDaily.date == day)).scalar_one()
+            row.updated_at = written.astimezone().replace(tzinfo=None)
+            session.commit()
+        for hour, expected in [(6, (60, False)), (7, (100, True))]:
+            with self.subTest(hour=hour):
+                lookup = make_close_lookup(self.service.repo, day, current_time=written.replace(hour=hour))
+                quote = lookup("cn", "600519")
+                self.assertEqual((quote.price, quote.is_stale), expected)
+
+    def test_exchange_ahead_close_updates_value_and_clears_alert(self) -> None:
+        aid = self._create_account_with_position(
+            symbol="600519", market="cn", currency="CNY", close=110, close_date=date(2026, 1, 13),
+        )
+        self._save_close("600519", date(2026, 1, 14), 120)
+        self._save_close("600519", date(2026, 1, 15), 130)
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account", target=str(aid), alert_type="portfolio_price_stale", parameters={},
+        )
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+            "src.services.portfolio_service.datetime",
+        ) as instant, patch.object(self.service, "_fetch_realtime_position_price", return_value=(None, None)):
+            clock.today.return_value = date(2026, 1, 13)
+            # Los Angeles is still on Tuesday, Shanghai closes on Wednesday.
+            for hour, expected_day, expected_price in [(6, 13, 110), (7, 14, 120)]:
+                with self.subTest(hour=hour):
+                    instant.now.return_value = datetime(2026, 1, 14, hour, 30, tzinfo=timezone.utc)
+                    snapshot = self.service.get_portfolio_snapshot(account_id=aid, include_realtime=False)
+                    alert = evaluate_portfolio_risk_alert(rule, portfolio_service=self.service)
+                    pos = snapshot["accounts"][0]["positions"][0]
+                    self.assertEqual(snapshot["as_of"], "2026-01-13")
+                    self.assertEqual(
+                        (pos["price_date"], pos["market_value_base"], pos["price_stale"], alert["triggered"]),
+                        (date(2026, 1, expected_day).isoformat(), expected_price * 10, False, False),
+                    )
+
+    def test_exchange_ahead_preserves_preclose_and_historical_cutoffs(self) -> None:
+        aid = self._create_account_with_position(
+            symbol="600519", market="cn", currency="CNY", close=110, close_date=date(2026, 1, 9),
+        )
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+            "src.services.portfolio_service.datetime",
+        ) as instant:
+            clock.today.return_value = date(2026, 1, 11)
+            for hour, as_of, stale in [
+                (6, None, False), (8, date(2026, 1, 11), True), (8, date(2026, 1, 10), False),
+            ]:
+                instant.now.return_value = datetime(2026, 1, 12, hour, tzinfo=timezone.utc)
+                snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=as_of, read_only=True)
+                position = snapshot["accounts"][0]["positions"][0]
+                self.assertEqual(position["price_stale"], stale)
+                self.assertEqual(position["price_date"], "2026-01-09")
+
+    def test_close_boundary_triggers_and_recovers_account_alert(self) -> None:
+        day = date(2026, 11, 27)
+        aid = self._create_account_with_position(
+            symbol="AAPL", market="us", currency="USD", close=110, close_date=date(2026, 11, 25),
+        )
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account", target=str(aid), alert_type="portfolio_price_stale", parameters={},
+        )
+        # Thanksgiving is followed by a 13:00 New York close.
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+            "src.services.portfolio_service.datetime",
+        ) as instant, patch.object(self.service, "_fetch_realtime_position_price", return_value=(None, None)):
+            clock.today.return_value = day
+            for hour, minute, stale in [(13, 0, False), (17, 59, False), (18, 0, True)]:
+                with self.subTest(hour=hour, minute=minute):
+                    instant.now.return_value = datetime(2026, 11, 27, hour, minute, tzinfo=timezone.utc)
+                    result = evaluate_portfolio_risk_alert(rule, portfolio_service=self.service)
+                    self.assertEqual(result["triggered"], stale)
+            self._save_close("AAPL", day, 112)
+            self.assertFalse(evaluate_portfolio_risk_alert(rule, portfolio_service=self.service)["triggered"])
+
     def test_current_snapshot_can_skip_realtime_quote_for_fast_load(self) -> None:
         today = date.today()
         account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
@@ -383,7 +635,7 @@ class PortfolioServiceTestCase(unittest.TestCase):
             market="cn",
             currency="CNY",
         )
-        self._save_close("600519", today - timedelta(days=1), 118.0)
+        self._save_close("600519", today - timedelta(days=30), 118.0)
 
         with patch.object(
             PortfolioService,
@@ -400,7 +652,7 @@ class PortfolioServiceTestCase(unittest.TestCase):
         pos = snapshot["accounts"][0]["positions"][0]
         self.assertAlmostEqual(pos["last_price"], 118.0, places=6)
         self.assertEqual(pos["price_source"], "history_close")
-        self.assertEqual(pos["price_date"], (today - timedelta(days=1)).isoformat())
+        self.assertEqual(pos["price_date"], (today - timedelta(days=30)).isoformat())
         self.assertTrue(pos["price_stale"])
         self.assertTrue(pos["price_available"])
 
@@ -858,26 +1110,26 @@ class PortfolioServiceTestCase(unittest.TestCase):
             currency="CNY",
             symbol="600519",
             close=110,
-            close_date=date(2026, 1, 2),
+            close_date=date(2026, 1, 5),
         )
         self.service.record_trade(
             account_id=aid,
             symbol="000001",
-            trade_date=date(2026, 1, 2),
+            trade_date=date(2026, 1, 5),
             side="buy",
             quantity=5,
             price=20,
             market="cn",
             currency="CNY",
         )
-        self._save_close("600519", date(2026, 1, 2), 110)
+        self._save_close("600519", date(2026, 1, 5), 110)
 
-        snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 3), cost_method="fifo")
+        snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 6), cost_method="fifo")
         positions = {item["symbol"]: item for item in snapshot["accounts"][0]["positions"]}
 
         stale_close = positions["600519"]
         self.assertEqual(stale_close["price_source"], "history_close")
-        self.assertEqual(stale_close["price_date"], "2026-01-02")
+        self.assertEqual(stale_close["price_date"], "2026-01-05")
         self.assertTrue(stale_close["price_stale"])
         self.assertTrue(stale_close["price_available"])
         self.assertAlmostEqual(stale_close["last_price"], 110.0, places=6)
@@ -900,6 +1152,9 @@ class PortfolioServiceTestCase(unittest.TestCase):
             account=account,
             as_of_date=date(2026, 1, 3),
             cost_method="avg",
+            lookup_close=make_close_lookup(
+                self.service.repo, date(2026, 1, 3), current_time=datetime(2026, 1, 3, tzinfo=timezone.utc),
+            ),
             fifo_lots={},
             avg_state={("AAPL", "us", "USD"): _AvgState(quantity=10.0, total_cost=0.0)},
         )
@@ -1861,6 +2116,608 @@ class PortfolioServiceTestCase(unittest.TestCase):
                 with self.assertRaises(PortfolioBusyError):
                     with repo.portfolio_write_session():
                         pass
+
+    def test_delete_buy_trade_before_sell_rejects_and_rolls_back(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        buy = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        sell = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 5),
+            side="sell",
+            quantity=10,
+            price=110,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", date(2026, 1, 5), 110.0)
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 5), cost_method="fifo")
+
+        with self.assertRaises(PortfolioOversellError):
+            self.service.delete_trade_event(buy["id"])
+
+        trades = self.service.list_trade_events(account_id=aid, page=1, page_size=20)
+        self.assertEqual(trades["total"], 2)
+        snap = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 5), cost_method="fifo")
+        self.assertEqual(snap["accounts"][0]["realized_pnl"], 100.0)
+
+        # Deleting the sell first releases the buy safely.
+        self.assertTrue(self.service.delete_trade_event(sell["id"]))
+        self.assertTrue(self.service.delete_trade_event(buy["id"]))
+
+    def test_delete_tiny_buy_before_tiny_sell_rejects_and_keeps_snapshot_replayable(self) -> None:
+        account = self.service.create_account(name="MicroDelete", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        buy = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=2e-8,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 5),
+            side="sell",
+            quantity=5e-9,
+            price=110,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 5), cost_method="avg")
+
+        with self.assertRaises(PortfolioOversellError):
+            self.service.delete_trade_event(buy["id"])
+
+        trades = self.service.list_trade_events(account_id=aid, page=1, page_size=20)
+        self.assertEqual(trades["total"], 2)
+        snap = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 5), cost_method="avg")
+        self.assertEqual(snap["accounts"][0]["positions"][0]["quantity"], round(1.5e-8, 8))
+
+    def test_empty_account_tiny_sell_rejects_without_creating_unreplayable_ledger(self) -> None:
+        aid = self.service.create_account(name="EmptyMicro", broker="Demo", market="cn", base_currency="CNY")["id"]
+
+        with self.assertRaises(PortfolioOversellError):
+            self.service.record_trade(
+                account_id=aid,
+                symbol="600519",
+                trade_date=date(2026, 1, 2),
+                side="sell",
+                quantity=5e-9,
+                price=110,
+                market="cn",
+                currency="CNY",
+            )
+
+        trades = self.service.list_trade_events(account_id=aid, page=1, page_size=20)
+        self.assertEqual(trades["total"], 0)
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 2), cost_method="avg")
+
+    def test_sub_picounit_sell_and_delete_reject_new_oversells(self) -> None:
+        empty_aid = self.service.create_account(name="SubPicoEmpty", broker="Demo", market="cn", base_currency="CNY")["id"]
+        with self.assertRaises(PortfolioOversellError):
+            self.service.record_trade(
+                account_id=empty_aid,
+                symbol="600519",
+                trade_date=date(2026, 1, 2),
+                side="sell",
+                quantity=5e-13,
+                price=100,
+                market="cn",
+                currency="CNY",
+            )
+        self.assertEqual(self.service.list_trade_events(account_id=empty_aid, page=1, page_size=20)["total"], 0)
+        self.service.get_portfolio_snapshot(account_id=empty_aid, as_of=date(2026, 1, 2), cost_method="avg")
+
+        del_aid = self.service.create_account(name="SubPicoDelete", broker="Demo", market="cn", base_currency="CNY")["id"]
+        buy = self.service.record_trade(
+            account_id=del_aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=2e-8,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=del_aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 5),
+            side="sell",
+            quantity=5e-13,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.get_portfolio_snapshot(account_id=del_aid, as_of=date(2026, 1, 5), cost_method="avg")
+        with self.assertRaises(PortfolioOversellError):
+            self.service.delete_trade_event(buy["id"])
+        self.assertEqual(self.service.list_trade_events(account_id=del_aid, page=1, page_size=20)["total"], 2)
+        self.service.get_portfolio_snapshot(account_id=del_aid, as_of=date(2026, 1, 5), cost_method="avg")
+
+    def test_delete_buy_expanding_legacy_shortfall_rejects_while_reducing_shortfall_allows(self) -> None:
+        aid = self.service.create_account(name="LegacyShortfall", broker="Demo", market="cn", base_currency="CNY")["id"]
+        buy = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10.0,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        # Seed a legacy oversold sell (qty=12 > 10, baseline shortfall=2.0) directly in storage.
+        with self.db.get_session() as session:
+            self.service.repo.add_trade_in_session(
+                session=session,
+                account_id=aid,
+                trade_uid="legacy-sell-oversell",
+                symbol="600519",
+                market="cn",
+                currency="CNY",
+                trade_date=date(2026, 1, 5),
+                side="sell",
+                quantity=12.0,
+                price=100.0,
+                fee=0.0,
+                tax=0.0,
+                note=None,
+                dedup_hash=None,
+            )
+            session.commit()
+
+        # Deleting the buy expands the shortfall from 2.0 to 12.0 and must be rejected.
+        with self.assertRaises(PortfolioOversellError):
+            self.service.delete_trade_event(buy["id"])
+        self.assertEqual(self.service.list_trade_events(account_id=aid, page=1, page_size=20)["total"], 2)
+
+        # Adding a buy on 2026-01-03 reduces the legacy shortfall from 2.0 to 1.0,
+        # and recording a 1:2 reverse split on an empty earlier date leaves it unchanged (still 2.0).
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 3),
+            side="buy",
+            quantity=1.0,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        action = self.service.record_corporate_action(
+            account_id=aid,
+            symbol="600519",
+            effective_date=date(2026, 1, 1),
+            action_type="split_adjustment",
+            market="cn",
+            currency="CNY",
+            split_ratio=0.5,
+        )
+        self.assertIsNotNone(action["id"])
+
+    def test_delete_buy_introducing_new_fifo_oversell_when_only_avg_was_oversold_rejects(self) -> None:
+        aid = self.service.create_account(name="FifoTransition", broker="Demo", market="cn", base_currency="CNY")["id"]
+        buy = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=5e-9,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        # Seed a legacy sell of 6e-9 directly so both FIFO and avg report shortfall=6e-9 initially
+        # (because 5e-9 <= EPS is ignored by both); verify deleting buy leaves baseline identical.
+        # Now add a second account with buy=10.0, sell=10.0, and check exact baseline_oversold behavior:
+        # deleting the buy when baseline had fifo_oversold=False, avg_oversold=True raises PortfolioOversellError.
+        with self.db.get_session() as session:
+            # Force _consume_fifo_lots/avg mismatch test via validate_position_timeline_in_session:
+            # sell=1.0 against empty position with baseline saying only avg was oversold.
+            self.service.repo.add_trade_in_session(
+                session=session,
+                account_id=aid,
+                trade_uid="legacy-sell-6e-9",
+                symbol="600519",
+                market="cn",
+                currency="CNY",
+                trade_date=date(2026, 1, 5),
+                side="sell",
+                quantity=1.0,
+                price=100.0,
+                fee=0.0,
+                tax=0.0,
+                note=None,
+                dedup_hash=None,
+            )
+            session.flush()
+            sell_rows = self.service.repo.list_trades_in_session(session=session, account_id=aid, as_of=date.max)
+            sell_id = next(r.id for r in sell_rows if r.side == "sell")
+            with self.assertRaises(PortfolioOversellError):
+                self.service.validate_position_timeline_in_session(
+                    session=session,
+                    account_id=aid,
+                    symbol="600519",
+                    market="cn",
+                    currency="CNY",
+                    baseline_shortfalls={int(sell_id): (False, 0.0, True, 1.0)},
+                )
+            session.rollback()
+        self.assertTrue(self.service.delete_trade_event(buy["id"]))
+
+    def test_reverse_split_crossing_eps_rejects_under_avg_replay(self) -> None:
+        aid = self.service.create_account(name="ReverseSplitEps", broker="Demo", market="cn", base_currency="CNY")["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=1.1e-8,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 6),
+            side="sell",
+            quantity=5e-10,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 7),
+            side="sell",
+            quantity=5e-9,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        # Before the reverse split: 1.1e-8 - 5e-10 = 1.05e-8 > EPS, so the 5e-9 sell succeeds.
+        # After a 0.94 reverse split on 2026-01-05: 1.1e-8 * 0.94 - 5e-10 = 9.84e-9 <= EPS,
+        # clamped to 0 after the 2026-01-06 sale, so the 2026-01-07 sell is rejected.
+        with self.assertRaises(PortfolioOversellError):
+            self.service.record_corporate_action(
+                account_id=aid,
+                symbol="600519",
+                effective_date=date(2026, 1, 5),
+                action_type="split_adjustment",
+                market="cn",
+                currency="CNY",
+                split_ratio=0.94,
+            )
+        self.assertEqual(self.service.list_corporate_action_events(account_id=aid, page=1, page_size=20)["total"], 0)
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 7), cost_method="avg")
+
+    def test_split_adjustment_timeline_guards_reverse_insert_and_forward_delete(self) -> None:
+        account = self.service.create_account(name="US", broker="Demo", market="us", base_currency="USD")
+        aid = account["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="AAPL",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=200,
+            market="us",
+            currency="USD",
+        )
+        fwd_split = self.service.record_corporate_action(
+            account_id=aid,
+            symbol="AAPL",
+            effective_date=date(2026, 1, 5),
+            action_type="split_adjustment",
+            market="us",
+            currency="USD",
+            split_ratio=2.0,
+        )
+        dividend = self.service.record_corporate_action(
+            account_id=aid,
+            symbol="AAPL",
+            effective_date=date(2026, 1, 6),
+            action_type="cash_dividend",
+            market="us",
+            currency="USD",
+            cash_dividend_per_share=0.5,
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="AAPL",
+            trade_date=date(2026, 1, 10),
+            side="sell",
+            quantity=15,
+            price=110,
+            market="us",
+            currency="USD",
+        )
+
+        with self.assertRaises(PortfolioOversellError):
+            self.service.delete_corporate_action_event(fwd_split["id"])
+        with self.assertRaises(PortfolioOversellError):
+            self.service.record_corporate_action(
+                account_id=aid,
+                symbol="AAPL",
+                effective_date=date(2026, 1, 7),
+                action_type="split_adjustment",
+                market="us",
+                currency="USD",
+                split_ratio=0.5,
+            )
+
+        # Cash dividends do not affect shares and can be deleted cleanly.
+        self.assertTrue(self.service.delete_corporate_action_event(dividend["id"]))
+        actions = self.service.list_corporate_action_events(account_id=aid, page=1, page_size=20)
+        self.assertEqual([item["id"] for item in actions["items"]], [fwd_split["id"]])
+        snap = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 10), cost_method="fifo")
+        self.assertEqual(snap["accounts"][0]["positions"][0]["quantity"], 5.0)
+
+    def test_unrelated_earlier_oversell_does_not_block_later_buy_or_split_delete(self) -> None:
+        account = self.service.create_account(name="Legacy", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+
+        # Seed a pre-existing historical oversell on Jan 5 (e.g. from legacy deletion).
+        self.service.repo.add_trade(
+            account_id=aid,
+            trade_uid="LEGACY-SELL-0105",
+            symbol="600519",
+            market="cn",
+            currency="CNY",
+            trade_date=date(2026, 1, 5),
+            side="sell",
+            quantity=10,
+            price=100,
+            fee=0,
+            tax=0,
+        )
+        later_buy = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 10),
+            side="buy",
+            quantity=10,
+            price=105,
+            market="cn",
+            currency="CNY",
+            trade_uid="REUSE-UID-1",
+        )
+        later_split = self.service.record_corporate_action(
+            account_id=aid,
+            symbol="600519",
+            effective_date=date(2026, 1, 12),
+            action_type="split_adjustment",
+            market="cn",
+            currency="CNY",
+            split_ratio=2.0,
+        )
+
+        # Deleting unrelated later buy & forward split must succeed and free trade_uid.
+        self.assertTrue(self.service.delete_corporate_action_event(later_split["id"]))
+        self.assertTrue(self.service.delete_trade_event(later_buy["id"]))
+        reentered = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=10,
+            price=95,
+            market="cn",
+            currency="CNY",
+            trade_uid="REUSE-UID-1",
+        )
+        self.assertGreater(reentered["id"], 0)
+
+        # Deleting a later buy that DOES support an even later sell must still fail.
+        buy_10 = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 10),
+            side="buy",
+            quantity=10,
+            price=105,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 15),
+            side="sell",
+            quantity=10,
+            price=110,
+            market="cn",
+            currency="CNY",
+        )
+        with self.assertRaises(PortfolioOversellError) as ctx:
+            self.service.delete_trade_event(buy_10["id"])
+        self.assertEqual(ctx.exception.trade_date, date(2026, 1, 15))
+
+    def test_near_one_reverse_split_ratio_triggers_timeline_validation(self) -> None:
+        aid = self.service.create_account(name="Precision", broker="Demo", market="cn", base_currency="CNY")["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=100,
+            price=10,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 10),
+            side="sell",
+            quantity=100,
+            price=11,
+            market="cn",
+            currency="CNY",
+        )
+        with self.assertRaises(PortfolioOversellError):
+            self.service.record_corporate_action(
+                account_id=aid,
+                symbol="600519",
+                effective_date=date(2026, 1, 5),
+                action_type="split_adjustment",
+                market="cn",
+                currency="CNY",
+                split_ratio=0.99999999,
+            )
+
+    def test_empty_position_split_edits_allow_unaffected_legacy_oversell(self) -> None:
+        aid = self.service.create_account(name="EmptySplitLegacy", broker="Demo", market="cn", base_currency="CNY")["id"]
+        empty_forward_split = self.service.record_corporate_action(
+            account_id=aid,
+            symbol="600519",
+            effective_date=date(2026, 1, 1),
+            action_type="split_adjustment",
+            market="cn",
+            currency="CNY",
+            split_ratio=2.0,
+        )
+        buy = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 3),
+            side="sell",
+            quantity=10,
+            price=110,
+            market="cn",
+            currency="CNY",
+        )
+        # Simulate pre-existing legacy oversell by deleting buy directly in repo.
+        with self.service.repo.portfolio_write_session() as session:
+            self.service.repo.delete_trade_in_session(session=session, trade_id=buy["id"])
+
+        # Editing splits on an empty Jan 1 position does not introduce or worsen oversell.
+        self.assertTrue(self.service.delete_corporate_action_event(empty_forward_split["id"]))
+        reverse_split = self.service.record_corporate_action(
+            account_id=aid,
+            symbol="600519",
+            effective_date=date(2026, 1, 1),
+            action_type="split_adjustment",
+            market="cn",
+            currency="CNY",
+            split_ratio=0.5,
+        )
+        self.assertGreater(reverse_split["id"], 0)
+
+        # Adding a second non-empty buy + split whose removal worsens Jan 3 still rejects.
+        aid2 = self.service.create_account(name="NonEmptySplit", broker="Demo", market="cn", base_currency="CNY")["id"]
+        self.service.record_trade(
+            account_id=aid2,
+            symbol="600519",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=5,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        active_split = self.service.record_corporate_action(
+            account_id=aid2,
+            symbol="600519",
+            effective_date=date(2026, 1, 2),
+            action_type="split_adjustment",
+            market="cn",
+            currency="CNY",
+            split_ratio=2.0,
+        )
+        self.service.record_trade(
+            account_id=aid2,
+            symbol="600519",
+            trade_date=date(2026, 1, 3),
+            side="sell",
+            quantity=10,
+            price=110,
+            market="cn",
+            currency="CNY",
+        )
+        with self.assertRaises(PortfolioOversellError):
+            self.service.delete_corporate_action_event(active_split["id"])
+
+    def test_tiny_avg_cost_missing_price_counts_as_unavailable_in_risk_report(self) -> None:
+        from src.services.portfolio_risk_service import PortfolioRiskService
+        from src.services.portfolio_alerts import PortfolioRiskAlert, evaluate_portfolio_risk_alert
+        from src.services.portfolio_service import _ResolvedPositionPrice
+
+        aid = self.service.create_account(name="TinyCost", broker="Demo", market="cn", base_currency="CNY")["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=100,
+            price=0.000000001,
+            market="cn",
+            currency="CNY",
+        )
+        risk_service = PortfolioRiskService(portfolio_service=self.service)
+        with (
+            patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]),
+            patch.object(
+                self.service,
+                "_resolve_position_price",
+                return_value=_ResolvedPositionPrice(
+                    price=0.0,
+                    source="missing",
+                    price_date=None,
+                    is_stale=True,
+                    is_available=False,
+                    provider=None,
+                ),
+            ),
+        ):
+            report = risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 3))
+
+        stop_loss = report["stop_loss"]
+        self.assertEqual(stop_loss["evaluated_count"], 0)
+        self.assertEqual(stop_loss["unavailable_count"], 1)
+        self.assertEqual(stop_loss["unavailable_symbols"], ["600519"])
+
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account",
+            target=str(aid),
+            alert_type="portfolio_stop_loss",
+            parameters={"mode": "near"},
+            metadata={"persisted_rule_id": 9, "effective_target": f"account:{aid}"},
+        )
+        alert_res = evaluate_portfolio_risk_alert(
+            rule,
+            risk_service=type("_RS", (), {"get_risk_report": staticmethod(lambda **_kw: report)})(),
+        )
+        self.assertEqual(alert_res["record_status"], "degraded")
+        self.assertIsNone(alert_res["observed_value"])
+        self.assertFalse(json.loads(alert_res["diagnostics"])["data_available"])
 
     def test_default_currency_for_all_supported_markets(self) -> None:
         expected = {

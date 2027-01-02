@@ -130,7 +130,7 @@ jobs:
               if (!pulls.length) return;
               const ok = pulls.every(eligible);
               await publish(sha, ok ? 'success' : 'failure',
-                ok ? 'Human review requirement satisfied' : '请勾选真人核验，缺失满 7 天将关闭 / Check Human review within 7 days');
+                ok ? 'Human review requirement satisfied' : '缺少真人核验，补齐后可重开 / Complete human review before reopening');
             };
             const sameHead = await openForHead();
             if (sameHead.length && context.payload.workflow_run?.head_sha === sha) {
@@ -138,51 +138,40 @@ jobs:
             }
             await publishFor(sameHead);
 
-            // A separate clock per PR, even when the commit status is shared.
-            // Only a scheduled run can close PRs. Never age from creation or updated_at.
+            // A status is shared by SHA, but the decision to close belongs to each PR.
             const label = 'needs-human-review';
-            const grace = 7 * 24 * 60 * 60 * 1000;
-            const issues = github.rest.issues;
             const hasLabel = pr => pr.labels.some(item => item.name === label);
             let refresh = false;
-            try {
-              for (const pr of sameHead) {
-                const params = { ...repo, issue_number: pr.number };
+            for (const pr of sameHead) {
+              const params = { ...repo, issue_number: pr.number };
+              try {
                 if (eligible(pr)) {
-                  if (hasLabel(pr)) await issues.removeLabel({ ...params, name: label });
+                  if (hasLabel(pr)) await github.rest.issues.removeLabel({ ...params, name: label });
                   continue;
                 }
+                refresh = true;
                 if (!hasLabel(pr)) {
-                  await issues.addLabels({ ...params, labels: [label] });
-                  continue;
-                }
-                if (context.eventName !== 'schedule') continue;
-                const history = await github.paginate(issues.listEvents, { ...params, per_page: 100 });
-                let since = 0;
-                for (const item of history) {
-                  if (item.event === 'reopened' || item.event === 'base_ref_changed') since = 0;
-                  if (item.label?.name !== label) continue;
-                  if (item.event === 'unlabeled') since = 0;
-                  if (item.event === 'labeled') {
-                    since = item.actor?.login === 'github-actions[bot]' ? Date.parse(item.created_at) : 0;
+                  try {
+                    await github.rest.issues.addLabels({ ...params, labels: [label] });
+                  } catch (error) {
+                    core.warning(`Cannot label PR #${pr.number}: ${error.message}`);
                   }
                 }
-                if (!since) {
-                  // A manually added label or a reopen cannot inherit an old deadline.
-                  await issues.removeLabel({ ...params, name: label });
-                  await issues.addLabels({ ...params, labels: [label] });
+                // A label can change updated_at. Read the author, head, base and body
+                // again immediately before closing, including for drafts and manual runs.
+                const key = { ...repo, pull_number: pr.number };
+                const { data: current } = await github.rest.pulls.get(key);
+                if (current.state !== 'open' || current.base.ref !== 'main' || current.head.sha !== sha) continue;
+                if (!current.user?.id || current.body === undefined) throw Error('Incomplete PR metadata');
+                if (eligible(current)) {
+                  if (hasLabel(current)) await github.rest.issues.removeLabel({ ...params, name: label });
                   continue;
                 }
-                if (Date.now() - since < grace) continue;
-                const key = { ...repo, pull_number: pr.number };
-                refresh = true;
-                const { data: current } = await github.rest.pulls.get(key);
-                if (current.state !== 'open' || current.base.ref !== 'main' || current.head.sha !== sha ||
-                    current.updated_at !== pr.updated_at || !hasLabel(current) || eligible(current)) continue;
                 await github.rest.pulls.update({ ...key, state: 'closed' });
+              } catch (error) {
+                core.setFailed(`Cannot enforce human review for PR #${pr.number}: ${error.message}`);
               }
-            } finally {
-              // A token-driven close may not trigger a closed event. Also refresh
-              // if the final live check found a changed PR or a later label edit failed.
-              if (refresh) await publishFor(await openForHead());
             }
+            // Token-driven closes need not emit a signal. Restore a shared status
+            // only if every remaining open PR on this commit is eligible.
+            if (refresh) await publishFor(await openForHead());
