@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -123,6 +123,20 @@ class PortfolioApiTestCase(unittest.TestCase):
         self.assertEqual(trade_resp.status_code, 200, trade_resp.text)
         self._save_close(symbol, date(2026, 1, 3), 110.0)
         return account_id
+
+    def test_fx_refresh_timeout_without_cache_does_not_store_a_rate(self) -> None:
+        service = PortfolioService()
+        aid = service.create_account(name="FX", broker="Demo", market="us", base_currency="USD")["id"]
+        day = date(2026, 1, 4)
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.side_effect = TimeoutError("timeout")
+            response = self.client.post(
+                "/api/v1/portfolio/fx/refresh", params={"account_id": aid, "as_of": day.isoformat()},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual((result["updated_count"], result["stale_count"], result["error_count"]), (0, 0, 1))
+        self.assertIsNone(service.repo.get_latest_fx_rate(from_currency="USD", to_currency="CNY", as_of=day))
 
     def test_event_api_rejects_non_finite_numbers_without_writes(self) -> None:
         aid = self._create_position()
@@ -266,6 +280,43 @@ class PortfolioApiTestCase(unittest.TestCase):
                 selected = response.json()
                 self.assertEqual(selected["total_market_value"], 700)
                 self.assertEqual(selected["accounts"][0]["total_market_value_aggregate"], 700)
+
+    def test_historical_exchange_today_uses_end_of_day_before_and_after_close(self) -> None:
+        aid = self._create_position(symbol="AAPL", market="us", currency="USD")
+        self._save_close("AAPL", date(2026, 1, 9), 118)
+        self._save_close("AAPL", date(2026, 1, 13), 130)
+        params = {"account_id": aid, "as_of": "2026-01-12", "include_realtime": False}
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+            "src.services.portfolio_service.datetime",
+        ) as instant:
+            clock.today.return_value = date(2026, 1, 13)
+            # Both New York noon and close are already January 13 in Shanghai.
+            for hour in (17, 21):
+                with self.subTest(hour=hour):
+                    instant.now.return_value = datetime(2026, 1, 12, hour, tzinfo=timezone.utc)
+                    response = self.client.get("/api/v1/portfolio/snapshot", params=params)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    pos = response.json()["accounts"][0]["positions"][0]
+                    self.assertEqual(pos["price_date"], "2026-01-09")
+                    self.assertTrue(pos["price_stale"])
+
+    def test_weekend_close_recomputes_staleness_without_looking_ahead(self) -> None:
+        aid = self._create_position()
+        friday, sunday, monday = date(2026, 1, 9), date(2026, 1, 11), date(2026, 1, 12)
+        self._save_close("600519", friday, 118.0)
+        self._save_close("600519", date(2026, 1, 13), 130.0)
+        for day, stale in [(sunday, False), (monday, True), (sunday, False)]:
+            with self.subTest(day=day):
+                response = self.client.get(
+                    "/api/v1/portfolio/snapshot",
+                    params={"account_id": aid, "as_of": day.isoformat(), "include_realtime": False},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                position = response.json()["accounts"][0]["positions"][0]
+                self.assertEqual(position["price_date"], friday.isoformat())
+                self.assertTrue(position["price_available"])
+                self.assertEqual(position["market_value_base"], 1180.0)
+                self.assertEqual(position["price_stale"], stale)
 
     def test_snapshot_include_realtime_false_skips_realtime_quote(self) -> None:
         today = date.today()
@@ -1447,6 +1498,91 @@ class PortfolioApiTestCase(unittest.TestCase):
         resp = self.client.get("/api/v1/portfolio/trades", params={"page_size": 101})
         self.assertEqual(resp.status_code, 422)
 
+    def test_delete_and_reverse_split_oversell_return_409_and_keep_snapshot_healthy(self) -> None:
+        acc_resp = self.client.post(
+            "/api/v1/portfolio/accounts",
+            json={"name": "Timeline", "broker": "Demo", "market": "us", "base_currency": "USD"},
+        )
+        self.assertEqual(acc_resp.status_code, 200)
+        account_id = acc_resp.json()["id"]
+
+        buy_resp = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": account_id,
+                "symbol": "AAPL",
+                "trade_date": "2026-01-02",
+                "side": "buy",
+                "quantity": 10,
+                "price": 100,
+                "fee": 0,
+                "tax": 0,
+                "market": "us",
+                "currency": "USD",
+            },
+        )
+        split_resp = self.client.post(
+            "/api/v1/portfolio/corporate-actions",
+            json={
+                "account_id": account_id,
+                "symbol": "AAPL",
+                "effective_date": "2026-01-05",
+                "action_type": "split_adjustment",
+                "market": "us",
+                "currency": "USD",
+                "split_ratio": 2.0,
+            },
+        )
+        sell_resp = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": account_id,
+                "symbol": "AAPL",
+                "trade_date": "2026-01-10",
+                "side": "sell",
+                "quantity": 15,
+                "price": 60,
+                "fee": 0,
+                "tax": 0,
+                "market": "us",
+                "currency": "USD",
+            },
+        )
+        self.assertEqual(buy_resp.status_code, 200)
+        self.assertEqual(split_resp.status_code, 200)
+        self.assertEqual(sell_resp.status_code, 200)
+
+        del_buy = self.client.delete(f"/api/v1/portfolio/trades/{buy_resp.json()['id']}")
+        self.assertEqual(del_buy.status_code, 409)
+        self.assertEqual(del_buy.json().get("error"), "portfolio_oversell")
+
+        del_split = self.client.delete(f"/api/v1/portfolio/corporate-actions/{split_resp.json()['id']}")
+        self.assertEqual(del_split.status_code, 409)
+        self.assertEqual(del_split.json().get("error"), "portfolio_oversell")
+
+        rev_split = self.client.post(
+            "/api/v1/portfolio/corporate-actions",
+            json={
+                "account_id": account_id,
+                "symbol": "AAPL",
+                "effective_date": "2026-01-07",
+                "action_type": "split_adjustment",
+                "market": "us",
+                "currency": "USD",
+                "split_ratio": 0.25,
+            },
+        )
+        self.assertEqual(rev_split.status_code, 409)
+        self.assertEqual(rev_split.json().get("error"), "portfolio_oversell")
+
+        snap = self.client.get(
+            "/api/v1/portfolio/snapshot",
+            params={"account_id": account_id, "as_of": "2026-01-10"},
+        )
+        self.assertEqual(snap.status_code, 200)
+        self.assertEqual(snap.json()["accounts"][0]["positions"][0]["quantity"], 5.0)
+
+
     def test_account_endpoints_expose_stable_ledger_scope_that_changes_for_backup_clone(self) -> None:
         create_resp = self.client.post(
             "/api/v1/portfolio/accounts",
@@ -1527,6 +1663,7 @@ class PortfolioApiTestCase(unittest.TestCase):
         self.assertNotEqual(overwritten_account["ledger_scope"], created["ledger_scope"])
         self.assertNotEqual(overwritten_account["ledger_scope"], post_trade_scope)
         self.assertEqual(overwritten_account["previous_ledger_scopes"], [])
+
 
 
 if __name__ == "__main__":

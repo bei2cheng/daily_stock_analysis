@@ -72,8 +72,8 @@ For English contributors: please fill in English.
 
 ## AI Usage & Human Review
 
-ZhuLinsen 本人创建的 PR 免勾选和超时关闭。其他作者请在真人核验后勾选下方必填项。未勾选不能合入，标记 `needs-human-review` 满 7 天仍未补齐会自动关闭，草稿同样适用。
-PRs opened by ZhuLinsen are exempt from the checkbox and automatic closure. Other authors must check the box after personally reviewing the diff. Missing declarations block merging. PRs, including drafts, close automatically after 7 days with the `needs-human-review` label.
+请在提交前完成真人核验并勾选下方必填项。面向 `main` 的 PR（含草稿）缺少有效声明时，复查后会直接关闭。补齐后可重开。仅 ZhuLinsen 本人创建的 PR 豁免。
+Review the diff yourself and check the required box before submitting. Checks close PRs targeting `main` (including drafts) immediately if the declaration is missing or invalid. You can reopen after completing it. Only PRs opened by ZhuLinsen are exempt.
 
 <!-- 参考 docs/CONTRIBUTING.md / docs/CONTRIBUTING_EN.md：欢迎 AI 辅助，但须由真人逐行核验，不接受未经人工审查的纯 AI 自动提交或商业推广 PR。 -->
 
