@@ -54,6 +54,7 @@ class HardFilterConfig:
     require_gap_consolidation_breakout: bool = False
     exclude_gap_high_exit: bool = False
     require_ma_climb_pullback: bool = False
+    require_n_shape_washout: bool = False
 
 
 @dataclass

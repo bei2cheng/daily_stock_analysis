@@ -41,6 +41,7 @@ from data_provider.tushare_fetcher import (
 )
 from src.core.gap_open_strategy import evaluate_gap_features
 from src.core.ma_climb_strategy import evaluate_ma_climb_features
+from src.core.n_shape_strategy import evaluate_n_shape_features
 from src.utils.rsi import wilder_rsi
 from src.core.trading_calendar import MarketPhase, build_market_phase_context, get_market_for_stock, is_market_open
 
@@ -78,6 +79,10 @@ _DAILY_FEATURE_DEFAULTS = {
     "ma_climb_setup": "",
     "ma_climb_cross_date": "",
     "ma10": pd.NA,
+    "n_shape_washout": False,
+    "n_shape_setup": "",
+    "n_shape_reference_date": "",
+    "n_shape_divergence_date": "",
     "daily_quality_score": pd.NA,
     "daily_quality_flags": "",
     "daily_source": "",
@@ -150,7 +155,7 @@ def enrich_daily_features(
             if daily_history_is_stale(hist, code=code):
                 hist = hist.copy()
                 hist.attrs["daily_stale"] = True
-            features = compute_daily_features(hist)
+            features = compute_daily_features(hist, code=code)
             features["daily_source"] = str(hist.attrs.get("daily_source", ""))
             metadata = {
                 "daily_source": features["daily_source"],
@@ -1127,7 +1132,7 @@ def _to_tencent_code(code: str) -> str:
     return f"sz{raw}"
 
 
-def compute_daily_features(hist: pd.DataFrame) -> dict[str, object]:
+def compute_daily_features(hist: pd.DataFrame, code: str | None = None) -> dict[str, object]:
     """Compute compact trend/reversal features from a daily K-line DataFrame."""
     df = _normalize_daily_history(hist)
     if df.empty:
@@ -1148,6 +1153,7 @@ def compute_daily_features(hist: pd.DataFrame) -> dict[str, object]:
     quality = _compute_daily_quality(hist, df)
     gap_features = evaluate_gap_features(df)
     ma_climb_features = evaluate_ma_climb_features(df)
+    n_shape_features = evaluate_n_shape_features(df, code=code)
 
     lookback_idx = max(0, len(close) - 61)
     base_close = float(close.iloc[lookback_idx])
@@ -1183,6 +1189,7 @@ def compute_daily_features(hist: pd.DataFrame) -> dict[str, object]:
         **quality,
         **gap_features,
         **ma_climb_features,
+        **n_shape_features,
     }
 
 

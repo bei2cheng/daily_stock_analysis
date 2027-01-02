@@ -1,0 +1,38 @@
+# First-board N-shape: shrink-volume confirmation after washout breakdown.
+name: n_shape_washout
+display_name: N字破位洗盘
+description: 低位首板后出现分歧阴线并破位洗盘，随后缩量涨停确认
+version: "1.0"
+category: trend
+tags: [n_shape, limit_up, washout]
+style:
+  risk_profile: aggressive
+  holding_period: short_term
+  execution_style: breakout
+  market_regime: [risk_on, reversal, high_volume]
+  capital_profile: high_liquidity
+  ui_badge: N字
+
+screening:
+  enabled: true
+  market_scope: [cn]
+  daily_enrich_max_candidates: 300
+  hard_filters:
+    exclude_st: true
+    amount_min: 80000000
+    change_pct_min: 9.0
+    change_pct_max: 20.5
+    require_n_shape_washout: true
+  tech_weight: 0.6
+  factor_weights:
+    momentum: 0.34
+    activity: 0.26
+    liquidity: 0.20
+    stability: 0.10
+    reversal: 0.10
+  ranking_hints: |
+    优先关注：
+    1. 此前出现低位首板，随后 1 至 2 日内有放量分歧阴线，洗盘低点跌破首板最低价
+    2. 最新交易日是该结构后的首次缩量涨停，且收盘价仍低于首板收盘价
+    3. 流动性足够，避免一字涨停无法成交
+  max_output: 5
